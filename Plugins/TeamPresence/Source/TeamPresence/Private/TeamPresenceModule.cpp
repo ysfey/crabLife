@@ -1,0 +1,815 @@
+// Team Presence
+// Shows who has this project open in Unreal right now, through a Firebase Realtime Database.
+// - Every HeartbeatSeconds: PUT /presence/<key>.json  {name, machine, startedAt, lastSeen, level, assets}
+// - Every RefreshSeconds:   GET /presence.json; entries older than OfflineAfterSeconds are hidden,
+//                           entries older than a day are deleted (left behind by crashes).
+// - Editor closes:          DELETE /presence/<key>.json
+// - Same level or asset open on two machines -> a notification on both, once per person and file.
+// Toolbar: "Aktif: N" button in the level editor toolbar; its menu lists everyone.
+// Auth: Firebase anonymous sign-in when a Web API Key is set; the refresh token stays in the user's Saved config.
+
+#include "TeamPresenceSettings.h"
+#include "Modules/ModuleManager.h"
+#include "Misc/App.h"
+#include "Misc/DateTime.h"
+#include "Misc/CoreDelegates.h"
+#include "Misc/PackageName.h"
+#include "Containers/Ticker.h"
+#include "HAL/PlatformProcess.h"
+#include "HttpModule.h"
+#include "HttpManager.h"
+#include "Interfaces/IHttpRequest.h"
+#include "Interfaces/IHttpResponse.h"
+#include "GenericPlatform/GenericPlatformHttp.h"
+#include "Dom/JsonObject.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
+#include "Editor.h"
+#include "Subsystems/AssetEditorSubsystem.h"
+#include "ToolMenus.h"
+#include "Styling/AppStyle.h"
+#include "ISettingsModule.h"
+#include "Framework/Notifications/NotificationManager.h"
+#include "Widgets/Notifications/SNotificationList.h"
+
+#define LOCTEXT_NAMESPACE "TeamPresence"
+
+DEFINE_LOG_CATEGORY_STATIC(LogTeamPresence, Log, All);
+
+namespace TeamPresence
+{
+	struct FEntry
+	{
+		FString Key;
+		FString Name;
+		FString Machine;
+		FString Level;
+		TArray<FString> Assets;
+		int64 StartedAt = 0;
+		int64 LastSeen = 0;
+	};
+
+	static int64 NowUnix()
+	{
+		return FDateTime::UtcNow().ToUnixTimestamp();
+	}
+
+	// Firebase keys may not contain . $ # [ ] / or control characters.
+	static FString SanitizeKey(const FString& In)
+	{
+		FString Out;
+		for (const TCHAR C : In)
+		{
+			const bool bBad = C < 32 || C == 127 || C == TEXT('.') || C == TEXT('$') || C == TEXT('#')
+				|| C == TEXT('[') || C == TEXT(']') || C == TEXT('/');
+			Out.AppendChar(bBad ? TEXT('_') : C);
+		}
+		return Out.IsEmpty() ? FString(TEXT("unknown")) : Out;
+	}
+
+	static FString ShortName(const FString& PackagePath)
+	{
+		return PackagePath.IsEmpty() ? FString(TEXT("-")) : FPackageName::GetShortName(PackagePath);
+	}
+
+	static FString ToJson(const TSharedRef<FJsonObject>& Object)
+	{
+		FString Out;
+		const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
+			TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Out);
+		FJsonSerializer::Serialize(Object, Writer);
+		return Out;
+	}
+
+	static TSharedPtr<FJsonObject> ParseObject(const FString& Text)
+	{
+		TSharedPtr<FJsonObject> Object;
+		const TSharedRef<TJsonReader<TCHAR>> Reader = TJsonReaderFactory<TCHAR>::Create(Text);
+		if (!FJsonSerializer::Deserialize(Reader, Object))
+		{
+			return nullptr;
+		}
+		return Object;
+	}
+
+	static FText Minutes(int64 Seconds)
+	{
+		return FText::AsNumber(FMath::Max<int64>(0, Seconds) / 60);
+	}
+}
+
+class FTeamPresenceModule : public IModuleInterface
+{
+	using FHttpRequestRef = TSharedRef<IHttpRequest, ESPMode::ThreadSafe>;
+
+public:
+	virtual void StartupModule() override
+	{
+		if (!GIsEditor || IsRunningCommandlet() || FApp::IsUnattended())
+		{
+			return;
+		}
+
+		Alive = MakeShared<bool>(true);
+		StartedAt = TeamPresence::NowUnix();
+
+		TickHandle = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateRaw(this, &FTeamPresenceModule::Tick), 1.0f);
+
+		UToolMenus::RegisterStartupCallback(
+			FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FTeamPresenceModule::RegisterMenus));
+
+		// OnEnginePreExit runs before core modules (HTTP included) shut down.
+		PreExitHandle = FCoreDelegates::OnEnginePreExit.AddRaw(this, &FTeamPresenceModule::GoOfflineBlocking);
+		MapOpenedHandle = FEditorDelegates::OnMapOpened.AddRaw(this, &FTeamPresenceModule::OnMapOpened);
+
+		if (GEditor)
+		{
+			if (UAssetEditorSubsystem* AssetEditors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
+			{
+				AssetOpenedHandle = AssetEditors->OnAssetOpenedInEditor().AddRaw(this, &FTeamPresenceModule::OnAssetOpened);
+			}
+		}
+	}
+
+	virtual void ShutdownModule() override
+	{
+		// Pending HTTP callbacks check this and do nothing once the module is gone.
+		Alive.Reset();
+
+		if (TickHandle.IsValid())
+		{
+			FTSTicker::GetCoreTicker().RemoveTicker(TickHandle);
+			TickHandle.Reset();
+		}
+
+		FCoreDelegates::OnEnginePreExit.Remove(PreExitHandle);
+		FEditorDelegates::OnMapOpened.Remove(MapOpenedHandle);
+
+		if (GEditor && UObjectInitialized())
+		{
+			if (UAssetEditorSubsystem* AssetEditors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
+			{
+				AssetEditors->OnAssetOpenedInEditor().Remove(AssetOpenedHandle);
+			}
+		}
+
+		if (UObjectInitialized() && UToolMenus::TryGet())
+		{
+			UToolMenus::UnRegisterStartupCallback(this);
+			UToolMenus::UnregisterOwner(this);
+		}
+	}
+
+private:
+	TSharedPtr<bool> Alive;
+	FTSTicker::FDelegateHandle TickHandle;
+	FDelegateHandle PreExitHandle;
+	FDelegateHandle MapOpenedHandle;
+	FDelegateHandle AssetOpenedHandle;
+
+	int64 StartedAt = 0;
+
+	// Firebase auth
+	FString IdToken;
+	double TokenExpiresAt = 0.0;
+	double NextAuthAttempt = 0.0;
+	bool bAuthInFlight = false;
+
+	// Scheduling
+	double NextHeartbeat = 0.0;
+	double NextFetch = 0.0;
+	bool bHeartbeatNow = true;
+	bool bFetchNow = true;
+	bool bHeartbeatInFlight = false;
+	bool bFetchInFlight = false;
+
+	// State
+	bool bOnline = false;          // our entry exists on the server
+	FString LastSentKey;           // key our entry was written under
+	FString LastError;
+	TArray<TeamPresence::FEntry> Others;
+	TSet<FString> WarnedPairs;     // "<otherKey>|<package>" already notified
+
+	// ---------------------------------------------------------------- settings / identity
+
+	static const UTeamPresenceProjectSettings* Project() { return GetDefault<UTeamPresenceProjectSettings>(); }
+	static const UTeamPresenceUserSettings* User() { return GetDefault<UTeamPresenceUserSettings>(); }
+
+	static bool IsConfigured() { return !Project()->DatabaseUrl.TrimStartAndEnd().IsEmpty(); }
+	static bool UsesAuth() { return !Project()->WebApiKey.TrimStartAndEnd().IsEmpty(); }
+
+	static FString MyName()
+	{
+		const FString Name = User()->DisplayName.TrimStartAndEnd();
+		return Name.IsEmpty() ? FString(FPlatformProcess::UserName()) : Name;
+	}
+
+	static FString MyMachine()
+	{
+		return FPlatformProcess::ComputerName();
+	}
+
+	static FString MyKey()
+	{
+		return TeamPresence::SanitizeKey(MyName() + TEXT("_") + MyMachine());
+	}
+
+	static FString CurrentLevel()
+	{
+		if (!GEditor)
+		{
+			return FString();
+		}
+		const UWorld* World = GEditor->GetEditorWorldContext().World();
+		if (!World)
+		{
+			return FString();
+		}
+		const FString Package = World->GetOutermost()->GetName();
+		return Package.StartsWith(TEXT("/Game/")) ? Package : FString();
+	}
+
+	static TArray<FString> OpenAssets()
+	{
+		TArray<FString> Result;
+		if (!GEditor)
+		{
+			return Result;
+		}
+		if (UAssetEditorSubsystem* AssetEditors = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
+		{
+			for (const UObject* Asset : AssetEditors->GetAllEditedAssets())
+			{
+				if (!Asset || Asset->IsA<UWorld>())
+				{
+					continue;
+				}
+				const FString Package = Asset->GetOutermost()->GetName();
+				if (Package.StartsWith(TEXT("/Game/")))
+				{
+					Result.AddUnique(Package);
+				}
+			}
+		}
+		Result.Sort();
+		return Result;
+	}
+
+	// ---------------------------------------------------------------- HTTP helpers
+
+	static FHttpRequestRef MakeRequest(const FString& Verb, const FString& Url, const FString& Body,
+		const FString& ContentType = TEXT("application/json"))
+	{
+		FHttpRequestRef Request = FHttpModule::Get().CreateRequest();
+		Request->SetVerb(Verb);
+		Request->SetURL(Url);
+		Request->SetTimeout(10.f);
+		if (!Body.IsEmpty())
+		{
+			Request->SetHeader(TEXT("Content-Type"), ContentType);
+			Request->SetContentAsString(Body);
+		}
+		return Request;
+	}
+
+	FString DbUrl(const FString& Path) const
+	{
+		FString Base = Project()->DatabaseUrl.TrimStartAndEnd();
+		while (Base.EndsWith(TEXT("/")))
+		{
+			Base.LeftChopInline(1);
+		}
+		FString Url = Base + Path + TEXT(".json");
+		if (!IdToken.IsEmpty())
+		{
+			Url += TEXT("?auth=") + IdToken;
+		}
+		return Url;
+	}
+
+	// Binds a completion handler that is skipped if the module has shut down meanwhile.
+	template <typename FHandler>
+	void Send(const FHttpRequestRef& Request, FHandler&& Handler)
+	{
+		TWeakPtr<bool> WeakAlive = Alive;
+		Request->OnProcessRequestComplete().BindLambda(
+			[this, WeakAlive, Handler = MoveTemp(Handler)](FHttpRequestPtr, FHttpResponsePtr Response, bool bConnected)
+			{
+				if (!WeakAlive.IsValid())
+				{
+					return;
+				}
+				const int32 Code = (bConnected && Response.IsValid()) ? Response->GetResponseCode() : 0;
+				const FString Body = Response.IsValid() ? Response->GetContentAsString() : FString();
+				Handler(Code, Body);
+			});
+		Request->ProcessRequest();
+	}
+
+	void SetError(const FString& Error)
+	{
+		if (LastError != Error)
+		{
+			UE_LOG(LogTeamPresence, Warning, TEXT("%s"), *Error);
+		}
+		LastError = Error;
+	}
+
+	// Server said the token is bad: drop it so the next tick signs in again.
+	void HandleAuthFailure(int32 Code, const FString& Body)
+	{
+		if (UsesAuth())
+		{
+			IdToken.Empty();
+		}
+		SetError(FString::Printf(TEXT("Firebase erisimi reddetti (%d). Veritabani kurallarini ve Web API Key'i kontrol et. %s"),
+			Code, *Body.Left(200)));
+	}
+
+	// ---------------------------------------------------------------- auth
+
+	// Returns true when requests can be sent (signed in, or no auth configured).
+	bool EnsureAuth()
+	{
+		if (!UsesAuth())
+		{
+			IdToken.Empty();
+			return true;
+		}
+
+		const double Now = FPlatformTime::Seconds();
+		if (!IdToken.IsEmpty() && Now < TokenExpiresAt - 300.0)
+		{
+			return true;
+		}
+		if (bAuthInFlight || Now < NextAuthAttempt)
+		{
+			return !IdToken.IsEmpty() && Now < TokenExpiresAt;
+		}
+
+		const FString ApiKey = Project()->WebApiKey.TrimStartAndEnd();
+		const FString SavedRefresh = User()->SavedRefreshToken;
+		bAuthInFlight = true;
+
+		if (!SavedRefresh.IsEmpty())
+		{
+			const FString Body = TEXT("grant_type=refresh_token&refresh_token=") + FGenericPlatformHttp::UrlEncode(SavedRefresh);
+			Send(MakeRequest(TEXT("POST"), TEXT("https://securetoken.googleapis.com/v1/token?key=") + ApiKey, Body,
+					TEXT("application/x-www-form-urlencoded")),
+				[this](int32 Code, const FString& Response)
+				{
+					bAuthInFlight = false;
+					const TSharedPtr<FJsonObject> Json = TeamPresence::ParseObject(Response);
+					if (Code == 200 && Json.IsValid())
+					{
+						StoreToken(Json->GetStringField(TEXT("id_token")), Json->GetStringField(TEXT("refresh_token")),
+							Json->GetStringField(TEXT("expires_in")));
+						return;
+					}
+					// Refresh token revoked or from another Firebase project: sign up again next tick.
+					SaveRefreshToken(FString());
+					NextAuthAttempt = FPlatformTime::Seconds() + 5.0;
+					SetError(FString::Printf(TEXT("Firebase token yenilenemedi (%d). %s"), Code, *Response.Left(200)));
+				});
+		}
+		else
+		{
+			Send(MakeRequest(TEXT("POST"), TEXT("https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=") + ApiKey,
+					TEXT("{\"returnSecureToken\":true}")),
+				[this](int32 Code, const FString& Response)
+				{
+					bAuthInFlight = false;
+					const TSharedPtr<FJsonObject> Json = TeamPresence::ParseObject(Response);
+					if (Code == 200 && Json.IsValid())
+					{
+						StoreToken(Json->GetStringField(TEXT("idToken")), Json->GetStringField(TEXT("refreshToken")),
+							Json->GetStringField(TEXT("expiresIn")));
+						return;
+					}
+					NextAuthAttempt = FPlatformTime::Seconds() + 30.0;
+					SetError(FString::Printf(
+						TEXT("Firebase'e giris yapilamadi (%d). Authentication > Sign-in method > Anonymous acik mi? %s"),
+						Code, *Response.Left(200)));
+				});
+		}
+		return false;
+	}
+
+	void StoreToken(const FString& Token, const FString& Refresh, const FString& ExpiresIn)
+	{
+		IdToken = Token;
+		TokenExpiresAt = FPlatformTime::Seconds() + FMath::Max(60, FCString::Atoi(*ExpiresIn));
+		if (!Refresh.IsEmpty())
+		{
+			SaveRefreshToken(Refresh);
+		}
+		LastError.Empty();
+		bHeartbeatNow = true;
+		bFetchNow = true;
+	}
+
+	static void SaveRefreshToken(const FString& Token)
+	{
+		UTeamPresenceUserSettings* Settings = GetMutableDefault<UTeamPresenceUserSettings>();
+		if (Settings->SavedRefreshToken != Token)
+		{
+			Settings->SavedRefreshToken = Token;
+			Settings->SaveConfig();
+		}
+	}
+
+	// ---------------------------------------------------------------- main loop
+
+	bool Tick(float)
+	{
+		if (!User()->bEnabled || !IsConfigured())
+		{
+			if (bOnline)
+			{
+				RemoveEntry(LastSentKey);
+				bOnline = false;
+				LastSentKey.Empty();
+			}
+			Others.Reset();
+			WarnedPairs.Reset();
+			return true;
+		}
+
+		if (!EnsureAuth())
+		{
+			return true;
+		}
+
+		const double Now = FPlatformTime::Seconds();
+		if ((bHeartbeatNow || Now >= NextHeartbeat) && !bHeartbeatInFlight)
+		{
+			SendHeartbeat();
+		}
+		if ((bFetchNow || Now >= NextFetch) && !bFetchInFlight)
+		{
+			FetchOthers();
+		}
+		return true;
+	}
+
+	void SendHeartbeat()
+	{
+		bHeartbeatNow = false;
+		NextHeartbeat = FPlatformTime::Seconds() + Project()->HeartbeatSeconds;
+
+		const FString Key = MyKey();
+		if (bOnline && !LastSentKey.IsEmpty() && LastSentKey != Key)
+		{
+			RemoveEntry(LastSentKey); // display name changed
+		}
+
+		const TSharedRef<FJsonObject> Body = MakeShared<FJsonObject>();
+		Body->SetStringField(TEXT("name"), MyName());
+		Body->SetStringField(TEXT("machine"), MyMachine());
+		Body->SetNumberField(TEXT("startedAt"), static_cast<double>(StartedAt));
+		Body->SetNumberField(TEXT("lastSeen"), static_cast<double>(TeamPresence::NowUnix()));
+		Body->SetStringField(TEXT("level"), CurrentLevel());
+		TArray<TSharedPtr<FJsonValue>> Assets;
+		for (const FString& Asset : OpenAssets())
+		{
+			Assets.Add(MakeShared<FJsonValueString>(Asset));
+		}
+		Body->SetArrayField(TEXT("assets"), Assets);
+
+		bHeartbeatInFlight = true;
+		Send(MakeRequest(TEXT("PUT"), DbUrl(TEXT("/presence/") + Key), TeamPresence::ToJson(Body)),
+			[this, Key](int32 Code, const FString& Response)
+			{
+				bHeartbeatInFlight = false;
+				if (Code == 200)
+				{
+					bOnline = true;
+					LastSentKey = Key;
+					LastError.Empty();
+				}
+				else if (Code == 401 || Code == 403)
+				{
+					HandleAuthFailure(Code, Response);
+				}
+				else
+				{
+					SetError(FString::Printf(TEXT("Heartbeat gonderilemedi (%d). Internet ya da Database URL? %s"),
+						Code, *Response.Left(200)));
+				}
+			});
+	}
+
+	void FetchOthers()
+	{
+		bFetchNow = false;
+		NextFetch = FPlatformTime::Seconds() + Project()->RefreshSeconds;
+		bFetchInFlight = true;
+
+		Send(MakeRequest(TEXT("GET"), DbUrl(TEXT("/presence")), FString()),
+			[this](int32 Code, const FString& Response)
+			{
+				bFetchInFlight = false;
+				if (Code == 401 || Code == 403)
+				{
+					HandleAuthFailure(Code, Response);
+					return;
+				}
+				if (Code != 200)
+				{
+					SetError(FString::Printf(TEXT("Liste alinamadi (%d). %s"), Code, *Response.Left(200)));
+					return;
+				}
+				ParseOthers(Response);
+				CheckConflicts();
+			});
+	}
+
+	void ParseOthers(const FString& Response)
+	{
+		Others.Reset();
+		const TSharedPtr<FJsonObject> Root = TeamPresence::ParseObject(Response); // "null" when empty
+		if (!Root.IsValid())
+		{
+			return;
+		}
+
+		const FString Self = MyKey();
+		const int64 Now = TeamPresence::NowUnix();
+		const int64 OfflineAfter = Project()->OfflineAfterSeconds;
+
+		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Root->Values)
+		{
+			const TSharedPtr<FJsonObject>* Object = nullptr;
+			if (Pair.Key == Self || !Pair.Value.IsValid() || !Pair.Value->TryGetObject(Object) || !Object)
+			{
+				continue;
+			}
+
+			TeamPresence::FEntry Entry;
+			Entry.Key = Pair.Key;
+			(*Object)->TryGetStringField(TEXT("name"), Entry.Name);
+			(*Object)->TryGetStringField(TEXT("machine"), Entry.Machine);
+			(*Object)->TryGetStringField(TEXT("level"), Entry.Level);
+			(*Object)->TryGetStringArrayField(TEXT("assets"), Entry.Assets);
+			double Number = 0.0;
+			if ((*Object)->TryGetNumberField(TEXT("startedAt"), Number)) { Entry.StartedAt = static_cast<int64>(Number); }
+			if ((*Object)->TryGetNumberField(TEXT("lastSeen"), Number)) { Entry.LastSeen = static_cast<int64>(Number); }
+
+			const int64 Age = Now - Entry.LastSeen;
+			if (Age > 24 * 60 * 60)
+			{
+				RemoveEntry(Entry.Key); // left behind by a crash long ago
+				continue;
+			}
+			if (Age > OfflineAfter)
+			{
+				continue;
+			}
+			if (Entry.Name.IsEmpty())
+			{
+				Entry.Name = Entry.Key;
+			}
+			Others.Add(MoveTemp(Entry));
+		}
+
+		Others.Sort([](const TeamPresence::FEntry& A, const TeamPresence::FEntry& B) { return A.Name < B.Name; });
+	}
+
+	void RemoveEntry(const FString& Key)
+	{
+		if (!Key.IsEmpty())
+		{
+			Send(MakeRequest(TEXT("DELETE"), DbUrl(TEXT("/presence/") + Key), FString()), [](int32, const FString&) {});
+		}
+	}
+
+	// Editor is closing: delete our entry and wait briefly so it actually leaves the machine.
+	void GoOfflineBlocking()
+	{
+		if (!bOnline || LastSentKey.IsEmpty())
+		{
+			return;
+		}
+		bOnline = false;
+
+		FHttpRequestRef Request = MakeRequest(TEXT("DELETE"), DbUrl(TEXT("/presence/") + LastSentKey), FString());
+		Request->ProcessRequest();
+
+		const double Deadline = FPlatformTime::Seconds() + 2.0;
+		while (!EHttpRequestStatus::IsFinished(Request->GetStatus()) && FPlatformTime::Seconds() < Deadline)
+		{
+			FHttpModule::Get().GetHttpManager().Tick(0.05f);
+			FPlatformProcess::Sleep(0.05f);
+		}
+	}
+
+	// ---------------------------------------------------------------- conflicts
+
+	void OnAssetOpened(UObject*, IAssetEditorInstance*)
+	{
+		bHeartbeatNow = true;
+		bFetchNow = true;
+	}
+
+	void OnMapOpened(const FString&, bool)
+	{
+		bHeartbeatNow = true;
+		bFetchNow = true;
+	}
+
+	void CheckConflicts()
+	{
+		if (!User()->bWarnOnSharedAsset)
+		{
+			WarnedPairs.Reset();
+			return;
+		}
+
+		const FString MyLevel = CurrentLevel();
+		const TArray<FString> MyAssets = OpenAssets();
+		TSet<FString> Active;
+
+		for (const TeamPresence::FEntry& Other : Others)
+		{
+			if (!MyLevel.IsEmpty() && Other.Level == MyLevel)
+			{
+				WarnOnce(Active, Other, MyLevel, true);
+			}
+			for (const FString& Asset : Other.Assets)
+			{
+				if (MyAssets.Contains(Asset))
+				{
+					WarnOnce(Active, Other, Asset, false);
+				}
+			}
+		}
+
+		// Forget pairs that no longer overlap, so a later overlap warns again.
+		WarnedPairs = MoveTemp(Active);
+	}
+
+	void WarnOnce(TSet<FString>& Active, const TeamPresence::FEntry& Other, const FString& Package, bool bIsLevel)
+	{
+		const FString PairKey = Other.Key + TEXT("|") + Package;
+		Active.Add(PairKey);
+		if (WarnedPairs.Contains(PairKey))
+		{
+			return;
+		}
+
+		FNotificationInfo Info(FText::Format(
+			LOCTEXT("SharedFile", "Dikkat: {0} su an ayni {1} acik tutuyor: {2}\nAyni anda duzenlerseniz birinin degisikligi kaybolur."),
+			FText::FromString(Other.Name),
+			bIsLevel ? LOCTEXT("KindLevel", "level'i") : LOCTEXT("KindAsset", "asset'i"),
+			FText::FromString(TeamPresence::ShortName(Package))));
+		Info.ExpireDuration = 10.f;
+		Info.bFireAndForget = true;
+		Info.Image = FAppStyle::GetBrush(TEXT("Icons.WarningWithColor"));
+		FSlateNotificationManager::Get().AddNotification(Info);
+	}
+
+	// ---------------------------------------------------------------- toolbar
+
+	void RegisterMenus()
+	{
+		FToolMenuOwnerScoped OwnerScoped(this);
+
+		UToolMenu* Toolbar = UToolMenus::Get()->ExtendMenu(TEXT("LevelEditor.LevelEditorToolBar.User"));
+		FToolMenuSection& Section = Toolbar->FindOrAddSection(TEXT("TeamPresence"));
+
+		FToolMenuEntry Entry = FToolMenuEntry::InitComboButton(
+			TEXT("TeamPresenceButton"),
+			FUIAction(),
+			FNewToolMenuDelegate::CreateRaw(this, &FTeamPresenceModule::FillMenu),
+			TAttribute<FText>::CreateRaw(this, &FTeamPresenceModule::ButtonLabel),
+			TAttribute<FText>::CreateRaw(this, &FTeamPresenceModule::ButtonTooltip),
+			FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("Icons.GroupActors")));
+		Entry.StyleNameOverride = TEXT("CalloutToolbar"); // show the label next to the icon
+		Section.AddEntry(Entry);
+	}
+
+	FText ButtonLabel() const
+	{
+		if (!User()->bEnabled)
+		{
+			return LOCTEXT("LabelOff", "Presence: kapali");
+		}
+		if (!IsConfigured())
+		{
+			return LOCTEXT("LabelNoConfig", "Presence: ayar yok");
+		}
+		if (!bOnline && !LastError.IsEmpty())
+		{
+			return LOCTEXT("LabelError", "Presence: hata");
+		}
+		return FText::Format(LOCTEXT("LabelActive", "Aktif: {0}"), FText::AsNumber(Others.Num() + 1));
+	}
+
+	FText ButtonTooltip() const
+	{
+		if (!LastError.IsEmpty())
+		{
+			return FText::FromString(LastError);
+		}
+		TArray<FString> Names;
+		Names.Add(MyName());
+		for (const TeamPresence::FEntry& Other : Others)
+		{
+			Names.Add(Other.Name);
+		}
+		return FText::Format(LOCTEXT("TooltipActive", "Projede su an acik olanlar: {0}"),
+			FText::FromString(FString::Join(Names, TEXT(", "))));
+	}
+
+	FText EntryTooltip(const TeamPresence::FEntry& Entry) const
+	{
+		const int64 Now = TeamPresence::NowUnix();
+		FString Assets;
+		for (const FString& Asset : Entry.Assets)
+		{
+			Assets += TEXT("\n  - ") + TeamPresence::ShortName(Asset);
+		}
+		if (Assets.IsEmpty())
+		{
+			Assets = TEXT(" yok");
+		}
+		return FText::Format(
+			LOCTEXT("EntryTooltip", "Bilgisayar: {0}\nLevel: {1}\n{2} dakikadir acik, son sinyal {3} sn once\nAcik asset'ler:{4}"),
+			FText::FromString(Entry.Machine),
+			FText::FromString(TeamPresence::ShortName(Entry.Level)),
+			TeamPresence::Minutes(Now - Entry.StartedAt),
+			FText::AsNumber(FMath::Max<int64>(0, Now - Entry.LastSeen)),
+			FText::FromString(Assets));
+	}
+
+	void FillMenu(UToolMenu* Menu)
+	{
+		FToolMenuSection& People = Menu->AddSection(TEXT("People"), LOCTEXT("PeopleHeader", "Su an projede"));
+
+		TeamPresence::FEntry Me;
+		Me.Name = MyName();
+		Me.Machine = MyMachine();
+		Me.Level = CurrentLevel();
+		Me.Assets = OpenAssets();
+		Me.StartedAt = StartedAt;
+		Me.LastSeen = TeamPresence::NowUnix();
+		People.AddMenuEntry(TEXT("Me"),
+			FText::Format(LOCTEXT("MeLabel", "{0} (sen) - {1}"), FText::FromString(Me.Name), FText::FromString(TeamPresence::ShortName(Me.Level))),
+			EntryTooltip(Me), FSlateIcon(), FUIAction());
+
+		for (const TeamPresence::FEntry& Other : Others)
+		{
+			People.AddMenuEntry(FName(*Other.Key),
+				FText::Format(LOCTEXT("OtherLabel", "{0} - {1}"), FText::FromString(Other.Name), FText::FromString(TeamPresence::ShortName(Other.Level))),
+				EntryTooltip(Other), FSlateIcon(), FUIAction());
+		}
+		if (Others.IsEmpty())
+		{
+			People.AddMenuEntry(TEXT("Nobody"), LOCTEXT("Nobody", "Baska kimse yok"), FText(), FSlateIcon(),
+				FUIAction(FExecuteAction(), FCanExecuteAction::CreateLambda([] { return false; })));
+		}
+
+		if (!LastError.IsEmpty())
+		{
+			FToolMenuSection& Errors = Menu->AddSection(TEXT("Error"), LOCTEXT("ErrorHeader", "Hata"));
+			Errors.AddMenuEntry(TEXT("LastError"), FText::FromString(LastError.Left(120)), FText::FromString(LastError),
+				FSlateIcon(), FUIAction());
+		}
+
+		FToolMenuSection& Actions = Menu->AddSection(TEXT("Actions"), LOCTEXT("ActionsHeader", "Islemler"));
+		Actions.AddMenuEntry(TEXT("Refresh"), LOCTEXT("Refresh", "Simdi yenile"), FText(),
+			FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("Icons.Refresh")),
+			FUIAction(FExecuteAction::CreateLambda([this]
+			{
+				bHeartbeatNow = true;
+				bFetchNow = true;
+				NextAuthAttempt = 0.0;
+			})));
+		Actions.AddMenuEntry(TEXT("ProjectSettings"), LOCTEXT("ProjectSettings", "Firebase ayarlari (Project Settings)..."), FText(),
+			FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("Icons.Settings")),
+			FUIAction(FExecuteAction::CreateLambda([]
+			{
+				OpenSettings(TEXT("Project"), GetDefault<UTeamPresenceProjectSettings>()->GetSectionName());
+			})));
+		Actions.AddMenuEntry(TEXT("UserSettings"), LOCTEXT("UserSettings", "Kisisel ayarlar (Editor Preferences)..."), FText(),
+			FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("Icons.Settings")),
+			FUIAction(FExecuteAction::CreateLambda([]
+			{
+				OpenSettings(TEXT("Editor"), GetDefault<UTeamPresenceUserSettings>()->GetSectionName());
+			})));
+	}
+
+	static void OpenSettings(FName Container, FName Section)
+	{
+		if (ISettingsModule* Settings = FModuleManager::GetModulePtr<ISettingsModule>(TEXT("Settings")))
+		{
+			Settings->ShowViewer(Container, TEXT("Plugins"), Section);
+		}
+	}
+};
+
+#undef LOCTEXT_NAMESPACE
+
+IMPLEMENT_MODULE(FTeamPresenceModule, TeamPresence)

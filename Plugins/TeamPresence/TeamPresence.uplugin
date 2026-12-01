@@ -1,0 +1,22 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Team Presence",
+	"Description": "Shows who has the project open in the editor right now (Firebase Realtime Database) and warns when two people open the same level or asset.",
+	"Category": "Editor",
+	"CreatedBy": "CrabGame",
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "TeamPresence",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit",
+			"PlatformAllowList": [
+				"Win64"
+			]
+		}
+	]
+}
