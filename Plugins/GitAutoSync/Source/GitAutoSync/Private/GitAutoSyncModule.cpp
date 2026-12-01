@@ -5,6 +5,8 @@
 //                    note (optional), then `git add -A`, commit, `git push`.
 // Anything that fails is shown in a dialog; the editor is never left in a half-merged state.
 // Both prompts can be switched off per user: Editor Preferences > Plugins > Git Auto Sync.
+// git.exe is looked up on PATH, in the usual Git for Windows folders, then in GitHub Desktop's bundled copy;
+// if none is found the editor says so once at startup.
 
 #include "GitAutoSyncSettings.h"
 #include "Modules/ModuleManager.h"
@@ -79,7 +81,31 @@ namespace GitAutoSync
 				return Candidate;
 			}
 		}
-		return FString();
+
+		// GitHub Desktop ships its own git under %LOCALAPPDATA%/GitHubDesktop/app-<version>/ and does not
+		// add it to PATH. Several versions can sit side by side; take the most recently installed one.
+		const FString DesktopRoot = FPaths::Combine(FPlatformMisc::GetEnvironmentVariable(TEXT("LOCALAPPDATA")), TEXT("GitHubDesktop"));
+		TArray<FString> AppDirs;
+		IFileManager::Get().FindFiles(AppDirs, *FPaths::Combine(DesktopRoot, TEXT("app-*")), /*Files*/ false, /*Directories*/ true);
+		FString Newest;
+		FDateTime NewestTime = FDateTime::MinValue();
+		for (const FString& AppDir : AppDirs)
+		{
+			const FString Candidate = FPaths::Combine(DesktopRoot, AppDir, TEXT("resources/app/git/cmd/git.exe"));
+			const FDateTime Time = IFileManager::Get().GetTimeStamp(*FPaths::Combine(DesktopRoot, AppDir));
+			if (IFileManager::Get().FileExists(*Candidate) && Time > NewestTime)
+			{
+				Newest = Candidate;
+				NewestTime = Time;
+			}
+		}
+		return Newest;
+	}
+
+	static const FString& GitPath()
+	{
+		static const FString Git = FindGit();
+		return Git;
 	}
 
 	static FString RepoDir()
@@ -92,7 +118,7 @@ namespace GitAutoSync
 	static FGitResult RunGit(const FString& Args)
 	{
 		FGitResult Result;
-		static const FString Git = FindGit();
+		const FString& Git = GitPath();
 		if (Git.IsEmpty())
 		{
 			Result.Err = TEXT("git.exe bulunamadi. Git for Windows kurulu mu?");
@@ -256,7 +282,31 @@ class FGitAutoSyncModule : public IModuleInterface
 public:
 	virtual void StartupModule() override
 	{
-		if (!GitAutoSync::ShouldRun() || !GitAutoSync::IsGitRepo())
+		if (!GitAutoSync::ShouldRun())
+		{
+			return;
+		}
+
+		const UGitAutoSyncSettings* Settings = GetDefault<UGitAutoSyncSettings>();
+		if (GitAutoSync::GitPath().IsEmpty())
+		{
+			// Without git nothing below can work; say so instead of silently doing nothing.
+			if (Settings->bAskPullOnStartup || Settings->bAskPushOnClose)
+			{
+				FMessageDialog::Open(EAppMsgType::Ok,
+					LOCTEXT("GitMissing",
+						"Git bulunamadi, otomatik pull/push calismayacak.\n\n"
+						"Cozum: Git for Windows kur (https://git-scm.com/download/win ya da PowerShell'de "
+						"'winget install --id Git.Git -e'), sonra editoru yeniden ac. "
+						"GitHub Desktop kuruluysa onun Git'i de otomatik bulunur.\n\n"
+						"Bu uyariyi kapatmak icin: Editor Preferences > Plugins > Git Auto Sync."),
+					LOCTEXT("GitMissingTitle", "Git Auto Sync"));
+			}
+			return;
+		}
+		UE_LOG(LogGitAutoSync, Log, TEXT("Using git: %s"), *GitAutoSync::GitPath());
+
+		if (!GitAutoSync::IsGitRepo())
 		{
 			return;
 		}
