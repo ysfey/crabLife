@@ -11,6 +11,7 @@ public class GitAutoSync : ModuleRules
 			"Core",
 			"CoreUObject",
 			"Engine",
+			"DeveloperSettings",
 			"Slate",
 			"SlateCore",
 			"UnrealEd",

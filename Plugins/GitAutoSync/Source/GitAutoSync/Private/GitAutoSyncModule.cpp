@@ -1,9 +1,12 @@
 // Git Auto Sync
 // - Editor opens  -> `git fetch`; if the remote has new commits, asks "pull?" and runs
 //                    `git pull --ff-only` (never merges or rebases on its own).
-// - Editor closes -> asks "push?"; on Yes: save all, `git add -A`, commit, `git push`.
+// - Editor closes -> asks "push?"; on Yes: save all, ask for a commit title (required) and
+//                    note (optional), then `git add -A`, commit, `git push`.
 // Anything that fails is shown in a dialog; the editor is never left in a half-merged state.
+// Both prompts can be switched off per user: Editor Preferences > Plugins > Git Auto Sync.
 
+#include "GitAutoSyncSettings.h"
 #include "Modules/ModuleManager.h"
 #include "Interfaces/IMainFrameModule.h"
 #include "Misc/MessageDialog.h"
@@ -15,6 +18,14 @@
 #include "HAL/PlatformMisc.h"
 #include "HAL/FileManager.h"
 #include "FileHelpers.h"
+#include "Misc/FileHelper.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Widgets/SWindow.h"
+#include "Widgets/SBoxPanel.h"
+#include "Widgets/Text/STextBlock.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Input/SMultiLineEditableTextBox.h"
 
 #define LOCTEXT_NAMESPACE "GitAutoSync"
 
@@ -104,6 +115,140 @@ namespace GitAutoSync
 	{
 		return GIsEditor && !IsRunningCommandlet() && !FApp::IsUnattended();
 	}
+
+	// Shared between the dialog's widgets; outlives the window safely.
+	struct FCommitDialogState
+	{
+		TSharedPtr<SEditableTextBox> TitleBox;
+		TSharedPtr<SMultiLineEditableTextBox> NoteBox;
+		TWeakPtr<SWindow> Window;
+		bool bConfirmed = false;
+
+		FString Title() const { return TitleBox.IsValid() ? TitleBox->GetText().ToString().TrimStartAndEnd() : FString(); }
+		FString Note() const { return NoteBox.IsValid() ? NoteBox->GetText().ToString().TrimStartAndEnd() : FString(); }
+
+		void Confirm()
+		{
+			if (Title().IsEmpty())
+			{
+				return;
+			}
+			bConfirmed = true;
+			if (TSharedPtr<SWindow> Pinned = Window.Pin())
+			{
+				Pinned->RequestDestroyWindow();
+			}
+		}
+	};
+
+	// Modal dialog: title (required) + note (optional). Returns false if the user cancelled.
+	static bool AskCommitMessage(FString& OutTitle, FString& OutNote)
+	{
+		TSharedRef<FCommitDialogState> State = MakeShared<FCommitDialogState>();
+
+		TSharedRef<SWindow> Window = SNew(SWindow)
+			.Title(LOCTEXT("CommitWindowTitle", "Git Auto Sync - Commit"))
+			.ClientSize(FVector2D(560.f, 340.f))
+			.SupportsMinimize(false)
+			.SupportsMaximize(false)
+			[
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight().Padding(12.f, 12.f, 12.f, 4.f)
+				[
+					SNew(STextBlock).Text(LOCTEXT("TitleLabel", "Baslik (zorunlu)"))
+				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(12.f, 0.f)
+				[
+					SAssignNew(State->TitleBox, SEditableTextBox)
+					.HintText(LOCTEXT("TitleHint", "Ne degisti? Kisa ozet"))
+					.OnTextCommitted_Lambda([State](const FText&, ETextCommit::Type Type)
+					{
+						if (Type == ETextCommit::OnEnter)
+						{
+							State->Confirm();
+						}
+					})
+				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(12.f, 10.f, 12.f, 4.f)
+				[
+					SNew(STextBlock).Text(LOCTEXT("NoteLabel", "Not (istege bagli)"))
+				]
+				+ SVerticalBox::Slot().FillHeight(1.f).Padding(12.f, 0.f)
+				[
+					SAssignNew(State->NoteBox, SMultiLineEditableTextBox)
+					.HintText(LOCTEXT("NoteHint", "Ayrintilar, neden, dikkat edilmesi gerekenler..."))
+					.AutoWrapText(true)
+				]
+				+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Right).Padding(12.f)
+				[
+					SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().AutoWidth().Padding(0.f, 0.f, 8.f, 0.f)
+					[
+						SNew(SButton)
+						.Text(LOCTEXT("CommitButton", "Commit ve Push"))
+						.IsEnabled_Lambda([State]() { return !State->Title().IsEmpty(); })
+						.OnClicked_Lambda([State]() { State->Confirm(); return FReply::Handled(); })
+					]
+					+ SHorizontalBox::Slot().AutoWidth()
+					[
+						SNew(SButton)
+						.Text(LOCTEXT("CancelButton", "Iptal"))
+						.OnClicked_Lambda([State]()
+						{
+							if (TSharedPtr<SWindow> Pinned = State->Window.Pin())
+							{
+								Pinned->RequestDestroyWindow();
+							}
+							return FReply::Handled();
+						})
+					]
+				]
+			];
+
+		State->Window = Window;
+		Window->SetWidgetToFocusOnActivate(State->TitleBox);
+
+		TSharedPtr<SWindow> Parent;
+		if (FModuleManager::Get().IsModuleLoaded(TEXT("MainFrame")))
+		{
+			Parent = FModuleManager::GetModuleChecked<IMainFrameModule>(TEXT("MainFrame")).GetParentWindow();
+		}
+		FSlateApplication::Get().AddModalWindow(Window, Parent);
+
+		if (!State->bConfirmed)
+		{
+			return false;
+		}
+		OutTitle = State->Title();
+		OutNote = State->Note();
+		return true;
+	}
+
+	// Commits via a message file so quotes, newlines and non-ASCII text survive intact.
+	static FGitResult CommitWithMessage(const FString& Title, const FString& Note)
+	{
+		FString Message = Title;
+		if (!Note.IsEmpty())
+		{
+			Message += TEXT("\n\n") + Note;
+		}
+		Message += FString::Printf(TEXT("\n\nEditor auto-commit: %s, %s\n"),
+			FPlatformProcess::UserName(), *FDateTime::Now().ToString(TEXT("%Y-%m-%d %H:%M")));
+
+		const FString MsgFile = FPaths::ConvertRelativePathToFull(
+			FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("GitAutoSync_CommitMessage.txt")));
+		if (!FFileHelper::SaveStringToFile(Message, *MsgFile, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+		{
+			FGitResult Failed;
+			Failed.Err = FString::Printf(TEXT("Commit mesaji dosyasi yazilamadi: %s"), *MsgFile);
+			return Failed;
+		}
+
+		// --cleanup=whitespace keeps note lines that start with '#'.
+		const FGitResult Result = RunGit(FString::Printf(TEXT("commit --cleanup=whitespace -F \"%s\""), *MsgFile));
+		IFileManager::Get().Delete(*MsgFile);
+		return Result;
+	}
 }
 
 class FGitAutoSyncModule : public IModuleInterface
@@ -116,8 +261,12 @@ public:
 			return;
 		}
 
-		PullOnStartup();
+		if (GetDefault<UGitAutoSyncSettings>()->bAskPullOnStartup)
+		{
+			PullOnStartup();
+		}
 
+		// Registered even when push is switched off, so turning it back on works without a restart.
 		IMainFrameModule& MainFrame = FModuleManager::LoadModuleChecked<IMainFrameModule>(TEXT("MainFrame"));
 		CanCloseHandle = MainFrame.RegisterCanCloseEditor(
 			IMainFrameModule::FMainFrameCanCloseEditor::CreateRaw(this, &FGitAutoSyncModule::OnCanCloseEditor));
@@ -204,7 +353,7 @@ private:
 	// Runs before the engine's own "save changes?" prompt. Return false to keep the editor open.
 	bool OnCanCloseEditor()
 	{
-		if (!HasAnythingToPush())
+		if (!GetDefault<UGitAutoSyncSettings>()->bAskPushOnClose || !HasAnythingToPush())
 		{
 			return true;
 		}
@@ -234,6 +383,16 @@ private:
 		// Save everything so the commit contains what the user sees in the editor.
 		FEditorFileUtils::SaveDirtyPackages(/*bPromptUserToSave*/ false, /*bSaveMapPackages*/ true, /*bSaveContentPackages*/ true);
 
+		// Ask for the message before the progress dialog opens. Cancel keeps the editor open.
+		FString Title;
+		FString Note;
+		const GitAutoSync::FGitResult Status = GitAutoSync::RunGit(TEXT("status --porcelain"));
+		const bool bHasChanges = Status.Ok() && !Status.Out.TrimStartAndEnd().IsEmpty();
+		if (bHasChanges && !GitAutoSync::AskCommitMessage(Title, Note))
+		{
+			return false;
+		}
+
 		FScopedSlowTask Task(3.f, LOCTEXT("Pushing", "GitHub'a gonderiliyor..."));
 		Task.MakeDialog();
 
@@ -248,9 +407,12 @@ private:
 		const GitAutoSync::FGitResult Staged = GitAutoSync::RunGit(TEXT("diff --cached --quiet"));
 		if (Staged.bLaunched && Staged.Code == 1) // 1 = there are staged changes
 		{
-			const FString Message = FString::Printf(TEXT("Editor auto-commit (%s, %s)"),
-				FPlatformProcess::UserName(), *FDateTime::Now().ToString(TEXT("%Y-%m-%d %H:%M")));
-			Step = GitAutoSync::RunGit(FString::Printf(TEXT("commit -m \"%s\""), *Message));
+			if (Title.IsEmpty() && !GitAutoSync::AskCommitMessage(Title, Note))
+			{
+				GitAutoSync::RunGit(TEXT("reset -q"));
+				return false;
+			}
+			Step = GitAutoSync::CommitWithMessage(Title, Note);
 			if (!Step.Ok())
 			{
 				return AskCloseAfterFailure(Step);
