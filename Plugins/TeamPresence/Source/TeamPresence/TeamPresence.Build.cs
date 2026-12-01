@@ -19,7 +19,9 @@ public class TeamPresence : ModuleRules
 			"ToolMenus",
 			"Settings",
 			"HTTP",
-			"Json"
+			"Json",
+			"ContentBrowser",
+			"AssetRegistry"
 		});
 	}
 }

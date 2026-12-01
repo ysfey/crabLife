@@ -4,8 +4,11 @@
 // - Every RefreshSeconds:   GET /presence.json; entries older than OfflineAfterSeconds are hidden,
 //                           entries older than a day are deleted (left behind by crashes).
 // - Editor closes:          DELETE /presence/<key>.json
-// - Same level or asset open on two machines -> a notification on both, once per person and file.
+// - Heartbeat also lists "modified" packages: unsaved, or saved this session (likely not pushed yet).
+// - A notification when someone modified a file you have open/modified, or has open a file you modified
+//   (once per person, file and kind). Both merely having it open is not warned about.
 // Toolbar: "Aktif: N" button in the level editor toolbar; its menu lists everyone.
+// Content Browser: a badge on assets other people have open (blue eye) or modified (red).
 // Auth: Firebase anonymous sign-in when a Web API Key is set; the refresh token stays in the user's Saved config.
 
 #include "TeamPresenceSettings.h"
@@ -32,6 +35,13 @@
 #include "ISettingsModule.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "Widgets/Notifications/SNotificationList.h"
+#include "Widgets/Images/SImage.h"
+#include "Widgets/Text/STextBlock.h"
+#include "ContentBrowserModule.h"
+#include "AssetRegistry/AssetData.h"
+#include "FileHelpers.h"
+#include "UObject/Package.h"
+#include "UObject/ObjectSaveContext.h"
 
 #define LOCTEXT_NAMESPACE "TeamPresence"
 
@@ -46,6 +56,7 @@ namespace TeamPresence
 		FString Machine;
 		FString Level;
 		TArray<FString> Assets;
+		TArray<FString> Modified; // unsaved, or saved this session (so most likely not pushed yet)
 		int64 StartedAt = 0;
 		int64 LastSeen = 0;
 	};
@@ -97,6 +108,13 @@ namespace TeamPresence
 	{
 		return FText::AsNumber(FMath::Max<int64>(0, Seconds) / 60);
 	}
+
+	// Who else has a package open / modified; drives the Content Browser badge.
+	struct FBadge
+	{
+		TArray<FString> Editors; // modified it
+		TArray<FString> Viewers; // only have it open
+	};
 }
 
 class FTeamPresenceModule : public IModuleInterface
@@ -131,6 +149,14 @@ public:
 				AssetOpenedHandle = AssetEditors->OnAssetOpenedInEditor().AddRaw(this, &FTeamPresenceModule::OnAssetOpened);
 			}
 		}
+
+		PackageSavedHandle = UPackage::PackageSavedWithContextEvent.AddRaw(this, &FTeamPresenceModule::OnPackageSaved);
+		PackageDirtyHandle = UPackage::PackageMarkedDirtyEvent.AddRaw(this, &FTeamPresenceModule::OnPackageMarkedDirty);
+
+		FContentBrowserModule& ContentBrowser = FModuleManager::LoadModuleChecked<FContentBrowserModule>(TEXT("ContentBrowser"));
+		BadgeHandle = ContentBrowser.AddAssetViewExtraStateGenerator(FAssetViewExtraStateGenerator(
+			FOnGenerateAssetViewExtraStateIndicators::CreateRaw(this, &FTeamPresenceModule::MakeBadgeIcon),
+			FOnGenerateAssetViewExtraStateIndicators::CreateRaw(this, &FTeamPresenceModule::MakeBadgeTooltip)));
 	}
 
 	virtual void ShutdownModule() override
@@ -146,6 +172,17 @@ public:
 
 		FCoreDelegates::OnEnginePreExit.Remove(PreExitHandle);
 		FEditorDelegates::OnMapOpened.Remove(MapOpenedHandle);
+		UPackage::PackageSavedWithContextEvent.Remove(PackageSavedHandle);
+		UPackage::PackageMarkedDirtyEvent.Remove(PackageDirtyHandle);
+
+		if (BadgeHandle.IsValid())
+		{
+			if (FContentBrowserModule* ContentBrowser = FModuleManager::GetModulePtr<FContentBrowserModule>(TEXT("ContentBrowser")))
+			{
+				ContentBrowser->RemoveAssetViewExtraStateGenerator(BadgeHandle);
+			}
+			BadgeHandle.Reset();
+		}
 
 		if (GEditor && UObjectInitialized())
 		{
@@ -168,8 +205,14 @@ private:
 	FDelegateHandle PreExitHandle;
 	FDelegateHandle MapOpenedHandle;
 	FDelegateHandle AssetOpenedHandle;
+	FDelegateHandle PackageSavedHandle;
+	FDelegateHandle PackageDirtyHandle;
+	FDelegateHandle BadgeHandle;
 
 	int64 StartedAt = 0;
+	TSet<FString> SavedThisSession;   // /Game/ packages saved since the editor opened
+	TSet<FString> LastSentModified;   // what the last heartbeat reported
+	TMap<FString, TeamPresence::FBadge> Badges; // package -> other people on it
 
 	// Firebase auth
 	FString IdToken;
@@ -253,6 +296,24 @@ private:
 				}
 			}
 		}
+		Result.Sort();
+		return Result;
+	}
+
+	TArray<FString> ModifiedAssets() const
+	{
+		TSet<FString> Packages = SavedThisSession;
+		TArray<UPackage*> Dirty;
+		FEditorFileUtils::GetDirtyPackages(Dirty);
+		for (const UPackage* Package : Dirty)
+		{
+			const FString Name = Package ? Package->GetName() : FString();
+			if (Name.StartsWith(TEXT("/Game/")))
+			{
+				Packages.Add(Name);
+			}
+		}
+		TArray<FString> Result = Packages.Array();
 		Result.Sort();
 		return Result;
 	}
@@ -433,6 +494,7 @@ private:
 				LastSentKey.Empty();
 			}
 			Others.Reset();
+			Badges.Reset();
 			WarnedPairs.Reset();
 			return true;
 		}
@@ -487,6 +549,14 @@ private:
 			Assets.Add(MakeShared<FJsonValueString>(Asset));
 		}
 		Body->SetArrayField(TEXT("assets"), Assets);
+		TArray<TSharedPtr<FJsonValue>> Modified;
+		LastSentModified.Reset();
+		for (const FString& Package : ModifiedAssets())
+		{
+			Modified.Add(MakeShared<FJsonValueString>(Package));
+			LastSentModified.Add(Package);
+		}
+		Body->SetArrayField(TEXT("modified"), Modified);
 
 		bHeartbeatInFlight = true;
 		Send(MakeRequest(TEXT("PUT"), DbUrl(TEXT("/presence/") + Key), TeamPresence::ToJson(Body)),
@@ -563,6 +633,7 @@ private:
 			(*Object)->TryGetStringField(TEXT("machine"), Entry.Machine);
 			(*Object)->TryGetStringField(TEXT("level"), Entry.Level);
 			(*Object)->TryGetStringArrayField(TEXT("assets"), Entry.Assets);
+			(*Object)->TryGetStringArrayField(TEXT("modified"), Entry.Modified);
 			double Number = 0.0;
 			if ((*Object)->TryGetNumberField(TEXT("startedAt"), Number)) { Entry.StartedAt = static_cast<int64>(Number); }
 			if ((*Object)->TryGetNumberField(TEXT("lastSeen"), Number)) { Entry.LastSeen = static_cast<int64>(Number); }
@@ -585,6 +656,34 @@ private:
 		}
 
 		Others.Sort([](const TeamPresence::FEntry& A, const TeamPresence::FEntry& B) { return A.Name < B.Name; });
+		RebuildBadges();
+	}
+
+	void RebuildBadges()
+	{
+		Badges.Reset();
+		for (const TeamPresence::FEntry& Other : Others)
+		{
+			TSet<FString> Seen;
+			for (const FString& Package : Other.Modified)
+			{
+				Badges.FindOrAdd(Package).Editors.Add(Other.Name);
+				Seen.Add(Package);
+			}
+			TArray<FString> Open = Other.Assets;
+			if (!Other.Level.IsEmpty())
+			{
+				Open.Add(Other.Level);
+			}
+			for (const FString& Package : Open)
+			{
+				if (!Seen.Contains(Package))
+				{
+					Badges.FindOrAdd(Package).Viewers.Add(Other.Name);
+					Seen.Add(Package);
+				}
+			}
+		}
 	}
 
 	void RemoveEntry(const FString& Key)
@@ -629,6 +728,29 @@ private:
 		bFetchNow = true;
 	}
 
+	void OnPackageSaved(const FString&, UPackage* Package, FObjectPostSaveContext)
+	{
+		const FString Name = Package ? Package->GetName() : FString();
+		if (Name.StartsWith(TEXT("/Game/")) && !SavedThisSession.Contains(Name))
+		{
+			SavedThisSession.Add(Name);
+			bHeartbeatNow = true;
+		}
+	}
+
+	void OnPackageMarkedDirty(UPackage* Package, bool)
+	{
+		const FString Name = Package ? Package->GetName() : FString();
+		// Only a package we haven't reported yet is news; avoids a heartbeat per edit.
+		if (Name.StartsWith(TEXT("/Game/")) && !LastSentModified.Contains(Name))
+		{
+			LastSentModified.Add(Name);
+			bHeartbeatNow = true;
+			bFetchNow = true;
+		}
+	}
+
+	// Only overlaps where someone actually changed the file count: both just looking at it is harmless.
 	void CheckConflicts()
 	{
 		if (!User()->bWarnOnSharedAsset)
@@ -637,21 +759,36 @@ private:
 			return;
 		}
 
+		TSet<FString> MyOpen(OpenAssets());
 		const FString MyLevel = CurrentLevel();
-		const TArray<FString> MyAssets = OpenAssets();
+		if (!MyLevel.IsEmpty())
+		{
+			MyOpen.Add(MyLevel);
+		}
+		const TSet<FString> MyModified(ModifiedAssets());
 		TSet<FString> Active;
 
 		for (const TeamPresence::FEntry& Other : Others)
 		{
-			if (!MyLevel.IsEmpty() && Other.Level == MyLevel)
+			TSet<FString> OtherOpen(Other.Assets);
+			if (!Other.Level.IsEmpty())
 			{
-				WarnOnce(Active, Other, MyLevel, true);
+				OtherOpen.Add(Other.Level);
 			}
-			for (const FString& Asset : Other.Assets)
+			const TSet<FString> OtherModified(Other.Modified);
+
+			for (const FString& Package : OtherModified)
 			{
-				if (MyAssets.Contains(Asset))
+				if (MyOpen.Contains(Package) || MyModified.Contains(Package))
 				{
-					WarnOnce(Active, Other, Asset, false);
+					WarnOnce(Active, Other, Package, /*bTheyModified*/ true);
+				}
+			}
+			for (const FString& Package : MyModified)
+			{
+				if (OtherOpen.Contains(Package) && !OtherModified.Contains(Package))
+				{
+					WarnOnce(Active, Other, Package, /*bTheyModified*/ false);
 				}
 			}
 		}
@@ -660,24 +797,81 @@ private:
 		WarnedPairs = MoveTemp(Active);
 	}
 
-	void WarnOnce(TSet<FString>& Active, const TeamPresence::FEntry& Other, const FString& Package, bool bIsLevel)
+	void WarnOnce(TSet<FString>& Active, const TeamPresence::FEntry& Other, const FString& Package, bool bTheyModified)
 	{
-		const FString PairKey = Other.Key + TEXT("|") + Package;
+		// Kind is part of the key: "they opened it" turning into "they changed it" warns again.
+		const FString PairKey = Other.Key + TEXT("|") + Package + (bTheyModified ? TEXT("|mod") : TEXT("|open"));
 		Active.Add(PairKey);
 		if (WarnedPairs.Contains(PairKey))
 		{
 			return;
 		}
 
-		FNotificationInfo Info(FText::Format(
-			LOCTEXT("SharedFile", "Dikkat: {0} su an ayni {1} acik tutuyor: {2}\nAyni anda duzenlerseniz birinin degisikligi kaybolur."),
-			FText::FromString(Other.Name),
-			bIsLevel ? LOCTEXT("KindLevel", "level'i") : LOCTEXT("KindAsset", "asset'i"),
-			FText::FromString(TeamPresence::ShortName(Package))));
+		const FText Name = FText::FromString(Other.Name);
+		const FText File = FText::FromString(TeamPresence::ShortName(Package));
+		FNotificationInfo Info(bTheyModified
+			? FText::Format(LOCTEXT("TheyModified",
+				"Dikkat: {0} bu dosyayi DEGISTIRDI ve henuz push etmedi: {1}\nSen de degistirirsen biriniz digerinin isini ezer."), Name, File)
+			: FText::Format(LOCTEXT("TheyOpened",
+				"Dikkat: senin degistirdigin {1} dosyasi su an {0} tarafindan da acik.\nO da degistirirse cakisma olur, haber ver."), Name, File));
 		Info.ExpireDuration = 10.f;
 		Info.bFireAndForget = true;
 		Info.Image = FAppStyle::GetBrush(TEXT("Icons.WarningWithColor"));
 		FSlateNotificationManager::Get().AddNotification(Info);
+	}
+
+	// ---------------------------------------------------------------- Content Browser badges
+
+	// Built once per asset tile; the lambdas read the latest Badges every frame, so they stay current.
+	TSharedRef<SWidget> MakeBadgeIcon(const FAssetData& AssetData)
+	{
+		const FString Package = AssetData.PackageName.ToString();
+		TWeakPtr<bool> WeakAlive = Alive;
+		return SNew(SImage)
+			.Image_Lambda([this, WeakAlive, Package]() -> const FSlateBrush*
+			{
+				const TeamPresence::FBadge* Badge = WeakAlive.IsValid() ? Badges.Find(Package) : nullptr;
+				const bool bModified = Badge && Badge->Editors.Num() > 0;
+				return FAppStyle::GetBrush(bModified ? TEXT("RevisionControl.CheckedOutByOtherUser") : TEXT("Icons.Visible"));
+			})
+			.ColorAndOpacity_Lambda([this, WeakAlive, Package]()
+			{
+				const TeamPresence::FBadge* Badge = WeakAlive.IsValid() ? Badges.Find(Package) : nullptr;
+				return (Badge && Badge->Editors.Num() > 0) ? FSlateColor(FLinearColor(1.f, 0.25f, 0.2f)) : FSlateColor(FLinearColor(0.3f, 0.7f, 1.f));
+			})
+			.Visibility_Lambda([this, WeakAlive, Package]()
+			{
+				return (WeakAlive.IsValid() && Badges.Contains(Package)) ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
+			});
+	}
+
+	TSharedRef<SWidget> MakeBadgeTooltip(const FAssetData& AssetData)
+	{
+		const FString Package = AssetData.PackageName.ToString();
+		TWeakPtr<bool> WeakAlive = Alive;
+		return SNew(STextBlock)
+			.Text_Lambda([this, WeakAlive, Package]()
+			{
+				const TeamPresence::FBadge* Badge = WeakAlive.IsValid() ? Badges.Find(Package) : nullptr;
+				if (!Badge)
+				{
+					return FText::GetEmpty();
+				}
+				FString Text;
+				if (Badge->Editors.Num() > 0)
+				{
+					Text += TEXT("Degistiriyor: ") + FString::Join(Badge->Editors, TEXT(", "));
+				}
+				if (Badge->Viewers.Num() > 0)
+				{
+					Text += (Text.IsEmpty() ? TEXT("") : TEXT("\n")) + FString(TEXT("Acik: ")) + FString::Join(Badge->Viewers, TEXT(", "));
+				}
+				return FText::FromString(Text);
+			})
+			.Visibility_Lambda([this, WeakAlive, Package]()
+			{
+				return (WeakAlive.IsValid() && Badges.Contains(Package)) ? EVisibility::Visible : EVisibility::Collapsed;
+			});
 	}
 
 	// ---------------------------------------------------------------- toolbar
@@ -745,13 +939,33 @@ private:
 		{
 			Assets = TEXT(" yok");
 		}
+		FString Modified;
+		for (const FString& Package : Entry.Modified)
+		{
+			Modified += TEXT("\n  - ") + TeamPresence::ShortName(Package);
+		}
+		if (Modified.IsEmpty())
+		{
+			Modified = TEXT(" yok");
+		}
 		return FText::Format(
-			LOCTEXT("EntryTooltip", "Bilgisayar: {0}\nLevel: {1}\n{2} dakikadir acik, son sinyal {3} sn once\nAcik asset'ler:{4}"),
+			LOCTEXT("EntryTooltip", "Bilgisayar: {0}\nLevel: {1}\n{2} dakikadir acik, son sinyal {3} sn once\nDegistirdikleri (push edilmemis olabilir):{5}\nAcik asset'ler:{4}"),
 			FText::FromString(Entry.Machine),
 			FText::FromString(TeamPresence::ShortName(Entry.Level)),
 			TeamPresence::Minutes(Now - Entry.StartedAt),
 			FText::AsNumber(FMath::Max<int64>(0, Now - Entry.LastSeen)),
-			FText::FromString(Assets));
+			FText::FromString(Assets),
+			FText::FromString(Modified));
+	}
+
+	static FText EntryLabel(const TeamPresence::FEntry& Entry, bool bIsMe)
+	{
+		FString Label = Entry.Name + (bIsMe ? TEXT(" (sen)") : TEXT("")) + TEXT(" - ") + TeamPresence::ShortName(Entry.Level);
+		if (Entry.Modified.Num() > 0)
+		{
+			Label += FString::Printf(TEXT("  [%d degisiklik]"), Entry.Modified.Num());
+		}
+		return FText::FromString(Label);
 	}
 
 	void FillMenu(UToolMenu* Menu)
@@ -763,17 +977,14 @@ private:
 		Me.Machine = MyMachine();
 		Me.Level = CurrentLevel();
 		Me.Assets = OpenAssets();
+		Me.Modified = ModifiedAssets();
 		Me.StartedAt = StartedAt;
 		Me.LastSeen = TeamPresence::NowUnix();
-		People.AddMenuEntry(TEXT("Me"),
-			FText::Format(LOCTEXT("MeLabel", "{0} (sen) - {1}"), FText::FromString(Me.Name), FText::FromString(TeamPresence::ShortName(Me.Level))),
-			EntryTooltip(Me), FSlateIcon(), FUIAction());
+		People.AddMenuEntry(TEXT("Me"), EntryLabel(Me, true), EntryTooltip(Me), FSlateIcon(), FUIAction());
 
 		for (const TeamPresence::FEntry& Other : Others)
 		{
-			People.AddMenuEntry(FName(*Other.Key),
-				FText::Format(LOCTEXT("OtherLabel", "{0} - {1}"), FText::FromString(Other.Name), FText::FromString(TeamPresence::ShortName(Other.Level))),
-				EntryTooltip(Other), FSlateIcon(), FUIAction());
+			People.AddMenuEntry(FName(*Other.Key), EntryLabel(Other, false), EntryTooltip(Other), FSlateIcon(), FUIAction());
 		}
 		if (Others.IsEmpty())
 		{

@@ -3,6 +3,9 @@
 //                    `git pull --ff-only` (never merges or rebases on its own).
 // - Editor closes -> asks "push?"; on Yes: save all, ask for a commit title (required) and
 //                    note (optional), then `git add -A`, commit, `git push`.
+//                    Before committing it fetches; if someone pushed changes to the same files it warns
+//                    and offers to commit without pushing. If they changed other files only, our commit
+//                    is rebased onto theirs (`git pull --rebase`) so the push goes through.
 // Anything that fails is shown in a dialog; the editor is never left in a half-merged state.
 // Both prompts can be switched off per user: Editor Preferences > Plugins > Git Auto Sync.
 // git.exe is looked up on PATH, in the usual Git for Windows folders, then in GitHub Desktop's bundled copy;
@@ -135,6 +138,67 @@ namespace GitAutoSync
 	static bool IsGitRepo()
 	{
 		return RunGit(TEXT("rev-parse --is-inside-work-tree")).Ok();
+	}
+
+	// Output lines of a git command; empty on failure. quotepath=false keeps non-ASCII paths readable.
+	static TArray<FString> GitLines(const FString& Args)
+	{
+		TArray<FString> Lines;
+		const FGitResult Result = RunGit(TEXT("-c core.quotepath=false ") + Args);
+		if (Result.Ok())
+		{
+			Result.Out.ParseIntoArrayLines(Lines, /*CullEmpty*/ true);
+		}
+		return Lines;
+	}
+
+	// Commits on the remote branch that we don't have yet. 0 when there is no upstream.
+	static int32 CommitsBehind()
+	{
+		const FGitResult Behind = RunGit(TEXT("rev-list --count HEAD..@{u}"));
+		return Behind.Ok() ? FCString::Atoi(*Behind.Out.TrimStartAndEnd()) : 0;
+	}
+
+	// Files changed here: uncommitted (incl. untracked) plus committed-but-not-pushed.
+	static TSet<FString> LocalChangedFiles()
+	{
+		TSet<FString> Files;
+		for (const FString& Line : GitLines(TEXT("status --porcelain --untracked-files=all")))
+		{
+			if (Line.Len() < 4)
+			{
+				continue;
+			}
+			FString Path = Line.Mid(3); // "XY path" or "XY old -> new"
+			FString Renamed;
+			if (Path.Split(TEXT(" -> "), nullptr, &Renamed))
+			{
+				Path = Renamed;
+			}
+			Files.Add(Path.TrimQuotes());
+		}
+		for (const FString& Path : GitLines(TEXT("diff --name-only @{u}...HEAD")))
+		{
+			Files.Add(Path.TrimStartAndEnd());
+		}
+		return Files;
+	}
+
+	// Files changed on the remote since our histories split.
+	static TSet<FString> RemoteChangedFiles()
+	{
+		TSet<FString> Files;
+		for (const FString& Path : GitLines(TEXT("diff --name-only HEAD...@{u}")))
+		{
+			Files.Add(Path.TrimStartAndEnd());
+		}
+		return Files;
+	}
+
+	static FString LastRemoteAuthor(const FString& Path)
+	{
+		const TArray<FString> Lines = GitLines(FString::Printf(TEXT("log -1 --format=%%an HEAD..@{u} -- \"%s\""), *Path));
+		return Lines.Num() > 0 ? Lines[0].TrimStartAndEnd() : FString(TEXT("?"));
 	}
 
 	static bool ShouldRun()
@@ -433,6 +497,54 @@ private:
 		// Save everything so the commit contains what the user sees in the editor.
 		FEditorFileUtils::SaveDirtyPackages(/*bPromptUserToSave*/ false, /*bSaveMapPackages*/ true, /*bSaveContentPackages*/ true);
 
+		// Has someone pushed changes to the same files meanwhile? Unreal assets can't be merged,
+		// so find out before committing instead of after a failed push.
+		{
+			FScopedSlowTask FetchTask(1.f, LOCTEXT("CheckingRemote", "GitHub'daki yeni degisiklikler kontrol ediliyor (git fetch)..."));
+			FetchTask.MakeDialog();
+			FetchTask.EnterProgressFrame();
+			GitAutoSync::RunGit(TEXT("fetch"));
+		}
+		const int32 Behind = GitAutoSync::CommitsBehind();
+		bool bPushAllowed = true;
+		if (Behind > 0)
+		{
+			const TSet<FString> Remote = GitAutoSync::RemoteChangedFiles();
+			TArray<FString> Overlap = GitAutoSync::LocalChangedFiles().Intersect(Remote).Array();
+			Overlap.Sort();
+			if (Overlap.Num() > 0)
+			{
+				FString List;
+				for (int32 Index = 0; Index < Overlap.Num() && Index < 15; ++Index)
+				{
+					List += FString::Printf(TEXT("  - %s  (%s)\n"), *Overlap[Index], *GitAutoSync::LastRemoteAuthor(Overlap[Index]));
+				}
+				if (Overlap.Num() > 15)
+				{
+					List += FString::Printf(TEXT("  ... ve %d dosya daha\n"), Overlap.Num() - 15);
+				}
+
+				const EAppReturnType::Type Answer = FMessageDialog::Open(EAppMsgType::YesNoCancel,
+					FText::Format(LOCTEXT("ConflictAhead",
+						"Dikkat: senin degistirdigin {0} dosyayi baskasi da degistirip GitHub'a push etmis:\n\n{1}\n"
+						"Unreal dosyalari birlestirilemez; ikinizden birinin degisikligi kaybolur.\n\n"
+						"Evet: commit et ama push etme (kimin degisikliginin kalacagina birlikte karar verin)\n"
+						"Hayir: commit ve push yapmadan kapat\n"
+						"Iptal: editoru kapatma"),
+						FText::AsNumber(Overlap.Num()), FText::FromString(List)),
+					LOCTEXT("ConflictAheadTitle", "Git Auto Sync - Cakisma"));
+				if (Answer == EAppReturnType::Cancel)
+				{
+					return false;
+				}
+				if (Answer == EAppReturnType::No)
+				{
+					return true;
+				}
+				bPushAllowed = false;
+			}
+		}
+
 		// Ask for the message before the progress dialog opens. Cancel keeps the editor open.
 		FString Title;
 		FString Note;
@@ -469,7 +581,27 @@ private:
 			}
 		}
 
+		if (!bPushAllowed)
+		{
+			FMessageDialog::Open(EAppMsgType::Ok,
+				LOCTEXT("KeptLocal",
+					"Commit bu bilgisayarda kaldi, push edilmedi.\n"
+					"Diger kisiyle konustuktan sonra GitHub Desktop'tan pull/push yapin."),
+				LOCTEXT("KeptLocalTitle", "Git Auto Sync"));
+			return true;
+		}
+
 		Task.EnterProgressFrame(1.f, LOCTEXT("PushingStep", "git push"));
+		if (Behind > 0)
+		{
+			// Remote changed only other files: put our commit on top of theirs so the push can go through.
+			Step = GitAutoSync::RunGit(TEXT("pull --rebase"));
+			if (!Step.Ok())
+			{
+				GitAutoSync::RunGit(TEXT("rebase --abort"));
+				return AskCloseAfterFailure(Step);
+			}
+		}
 		Step = GitAutoSync::RunGit(TEXT("push -u origin HEAD"));
 		if (!Step.Ok())
 		{
