@@ -437,6 +437,16 @@ private:
 			return true;
 		}
 
+		// An unquoted URL in an .ini is cut at "//" (read as a comment), leaving just "https:".
+		const FString Url = Project()->DatabaseUrl.TrimStartAndEnd();
+		if (!Url.StartsWith(TEXT("https://")) || Url.Len() <= 8)
+		{
+			SetError(FString::Printf(
+				TEXT("Database URL bozuk: '%s'. Config/DefaultEditor.ini icinde DatabaseUrl=\"https://...\" seklinde tirnak icinde olmali."),
+				*Url));
+			return true;
+		}
+
 		if (!EnsureAuth())
 		{
 			return true;
