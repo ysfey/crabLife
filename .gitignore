@@ -72,3 +72,8 @@ Plugins/**/Intermediate/*
 
 # Cache files for the editor to use
 DerivedDataCache/*
+
+# GitAutoSync plugin ships prebuilt so teammates without Visual Studio can open the project
+!Plugins/GitAutoSync/Binaries/Win64/
+!Plugins/GitAutoSync/Binaries/Win64/*.dll
+!Plugins/GitAutoSync/Binaries/Win64/*.modules
