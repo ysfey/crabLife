@@ -21,7 +21,8 @@ public class TeamPresence : ModuleRules
 			"HTTP",
 			"Json",
 			"ContentBrowser",
-			"AssetRegistry"
+			"AssetRegistry",
+			"LevelEditor"
 		});
 	}
 }

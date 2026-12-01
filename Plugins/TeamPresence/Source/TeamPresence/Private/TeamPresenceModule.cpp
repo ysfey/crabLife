@@ -8,7 +8,9 @@
 // - A notification when someone modified a file you have open/modified, or has open a file you modified
 //   (once per person, file and kind). Both merely having it open is not warned about.
 // Toolbar: "Aktif: N" button in the level editor toolbar; its menu lists everyone.
-// Content Browser: a badge on assets other people have open (blue eye) or modified (red).
+// Content Browser: a badge on assets other people have open (eye) or modified; colored per person.
+// Window > Takim: team panel (expandable rows, click an asset to find it in the Content Browser).
+// Viewport: "Ali de bu level'da" label. Status bar: "N kisi aktif" (click opens the panel).
 // Auth: Firebase anonymous sign-in when a Web API Key is set; the refresh token stays in the user's Saved config.
 
 #include "TeamPresenceSettings.h"
@@ -42,6 +44,20 @@
 #include "FileHelpers.h"
 #include "UObject/Package.h"
 #include "UObject/ObjectSaveContext.h"
+#include "Framework/Docking/TabManager.h"
+#include "Widgets/Docking/SDockTab.h"
+#include "Widgets/Layout/SExpandableArea.h"
+#include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SHyperlink.h"
+#include "Styling/CoreStyle.h"
+#include "Framework/Application/SlateApplication.h"
+#include "LevelEditor.h"
+#include "SLevelViewport.h"
+#include "AssetRegistry/IAssetRegistry.h"
+#include "IContentBrowserSingleton.h"
 
 #define LOCTEXT_NAMESPACE "TeamPresence"
 
@@ -114,7 +130,17 @@ namespace TeamPresence
 	{
 		TArray<FString> Editors; // modified it
 		TArray<FString> Viewers; // only have it open
+		FString ColorKey;        // whose color the badge takes (first editor, else first viewer)
 	};
+
+	// Stable per person (same key -> same color on every machine), bright enough on dark UI.
+	static FLinearColor PersonColor(const FString& Key)
+	{
+		const uint8 Hue = static_cast<uint8>(FCrc::StrCrc32(*Key) % 256);
+		return FLinearColor::MakeFromHSV8(Hue, 170, 240);
+	}
+
+	static const FName PanelTabName(TEXT("TeamPresencePanel"));
 }
 
 class FTeamPresenceModule : public IModuleInterface
@@ -154,6 +180,12 @@ public:
 		PackageDirtyHandle = UPackage::PackageMarkedDirtyEvent.AddRaw(this, &FTeamPresenceModule::OnPackageMarkedDirty);
 
 		FContentBrowserModule& ContentBrowser = FModuleManager::LoadModuleChecked<FContentBrowserModule>(TEXT("ContentBrowser"));
+		FGlobalTabmanager::Get()->RegisterNomadTabSpawner(TeamPresence::PanelTabName,
+				FOnSpawnTab::CreateRaw(this, &FTeamPresenceModule::SpawnPanel))
+			.SetDisplayName(LOCTEXT("PanelTabTitle", "Takim"))
+			.SetTooltipText(LOCTEXT("PanelTabTooltip", "Projeyi su an acik tutanlar ve ne uzerinde calistiklari"))
+			.SetIcon(FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("Icons.GroupActors")));
+
 		BadgeHandle = ContentBrowser.AddAssetViewExtraStateGenerator(FAssetViewExtraStateGenerator(
 			FOnGenerateAssetViewExtraStateIndicators::CreateRaw(this, &FTeamPresenceModule::MakeBadgeIcon),
 			FOnGenerateAssetViewExtraStateIndicators::CreateRaw(this, &FTeamPresenceModule::MakeBadgeTooltip)));
@@ -182,6 +214,12 @@ public:
 				ContentBrowser->RemoveAssetViewExtraStateGenerator(BadgeHandle);
 			}
 			BadgeHandle.Reset();
+		}
+
+		DetachViewportLabel();
+		if (FSlateApplication::IsInitialized())
+		{
+			FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(TeamPresence::PanelTabName);
 		}
 
 		if (GEditor && UObjectInitialized())
@@ -509,6 +547,8 @@ private:
 			return true;
 		}
 
+		AttachViewportLabel();
+
 		if (!EnsureAuth())
 		{
 			return true;
@@ -603,6 +643,7 @@ private:
 				}
 				ParseOthers(Response);
 				CheckConflicts();
+				RebuildPanel();
 			});
 	}
 
@@ -667,7 +708,12 @@ private:
 			TSet<FString> Seen;
 			for (const FString& Package : Other.Modified)
 			{
-				Badges.FindOrAdd(Package).Editors.Add(Other.Name);
+				TeamPresence::FBadge& Badge = Badges.FindOrAdd(Package);
+				if (Badge.Editors.Num() == 0)
+				{
+					Badge.ColorKey = Other.Key;
+				}
+				Badge.Editors.Add(Other.Name);
 				Seen.Add(Package);
 			}
 			TArray<FString> Open = Other.Assets;
@@ -679,7 +725,12 @@ private:
 			{
 				if (!Seen.Contains(Package))
 				{
-					Badges.FindOrAdd(Package).Viewers.Add(Other.Name);
+					TeamPresence::FBadge& Badge = Badges.FindOrAdd(Package);
+					if (Badge.ColorKey.IsEmpty())
+					{
+						Badge.ColorKey = Other.Key;
+					}
+					Badge.Viewers.Add(Other.Name);
 					Seen.Add(Package);
 				}
 			}
@@ -837,7 +888,8 @@ private:
 			.ColorAndOpacity_Lambda([this, WeakAlive, Package]()
 			{
 				const TeamPresence::FBadge* Badge = WeakAlive.IsValid() ? Badges.Find(Package) : nullptr;
-				return (Badge && Badge->Editors.Num() > 0) ? FSlateColor(FLinearColor(1.f, 0.25f, 0.2f)) : FSlateColor(FLinearColor(0.3f, 0.7f, 1.f));
+				// Icon shape says what (pencil-ish = modified, eye = open), color says who.
+				return Badge ? FSlateColor(TeamPresence::PersonColor(Badge->ColorKey)) : FSlateColor::UseForeground();
 			})
 			.Visibility_Lambda([this, WeakAlive, Package]()
 			{
@@ -874,6 +926,285 @@ private:
 			});
 	}
 
+	// ---------------------------------------------------------------- team panel (Window > Takim)
+
+	TSharedPtr<SVerticalBox> PanelList;
+	TSet<FString> ExpandedKeys;
+
+	TSharedRef<SDockTab> SpawnPanel(const FSpawnTabArgs&)
+	{
+		TSharedRef<SDockTab> Tab = SNew(SDockTab)
+			.TabRole(ETabRole::NomadTab)
+			[
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight().Padding(8.f, 8.f, 8.f, 4.f)
+				[
+					SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
+					[
+						SNew(STextBlock)
+						.Font(FCoreStyle::GetDefaultFontStyle("Bold", 12))
+						.Text_Lambda([this]() { return ButtonLabel(); })
+					]
+					+ SHorizontalBox::Slot().AutoWidth()
+					[
+						SNew(SButton)
+						.Text(LOCTEXT("PanelRefresh", "Yenile"))
+						.OnClicked_Lambda([this]()
+						{
+							bHeartbeatNow = true;
+							bFetchNow = true;
+							return FReply::Handled();
+						})
+					]
+				]
+				+ SVerticalBox::Slot().FillHeight(1.f)
+				[
+					SNew(SScrollBox)
+					+ SScrollBox::Slot()
+					[
+						SAssignNew(PanelList, SVerticalBox)
+					]
+				]
+			];
+		RebuildPanel();
+		return Tab;
+	}
+
+	// Rebuilt after every fetch (30 s); expanded rows stay expanded.
+	void RebuildPanel()
+	{
+		if (!PanelList.IsValid())
+		{
+			return;
+		}
+		PanelList->ClearChildren();
+
+		if (!LastError.IsEmpty())
+		{
+			PanelList->AddSlot().AutoHeight().Padding(8.f, 4.f)
+			[
+				SNew(STextBlock).Text(FText::FromString(LastError)).AutoWrapText(true)
+				.ColorAndOpacity(FLinearColor(1.f, 0.35f, 0.3f))
+			];
+		}
+
+		TeamPresence::FEntry Me;
+		Me.Key = MyKey();
+		Me.Name = MyName();
+		Me.Machine = MyMachine();
+		Me.Level = CurrentLevel();
+		Me.Assets = OpenAssets();
+		Me.Modified = ModifiedAssets();
+		Me.StartedAt = StartedAt;
+		Me.LastSeen = TeamPresence::NowUnix();
+		AddPersonRow(Me, true);
+		for (const TeamPresence::FEntry& Other : Others)
+		{
+			AddPersonRow(Other, false);
+		}
+		if (Others.IsEmpty())
+		{
+			PanelList->AddSlot().AutoHeight().Padding(12.f, 8.f)
+			[
+				SNew(STextBlock).Text(LOCTEXT("PanelNobody", "Su an baska kimse yok."))
+				.ColorAndOpacity(FSlateColor::UseSubduedForeground())
+			];
+		}
+	}
+
+	void AddPersonRow(const TeamPresence::FEntry& Entry, bool bIsMe)
+	{
+		const FString Key = Entry.Key;
+		const bool bModifying = Entry.Modified.Num() > 0;
+		const bool bWorking = bModifying || Entry.Assets.Num() > 0;
+		const FText Status = bModifying
+			? FText::Format(LOCTEXT("StatusModifying", "degistiriyor ({0})"), FText::AsNumber(Entry.Modified.Num()))
+			: (bWorking ? LOCTEXT("StatusOpen", "asset acik") : LOCTEXT("StatusIdle", "level'da"));
+		const FLinearColor StatusColor = bModifying ? FLinearColor(1.f, 0.45f, 0.3f)
+			: (bWorking ? FLinearColor(0.4f, 0.9f, 0.45f) : FLinearColor(0.6f, 0.6f, 0.6f));
+
+		TSharedRef<SVerticalBox> Body = SNew(SVerticalBox);
+		const int64 Now = TeamPresence::NowUnix();
+		Body->AddSlot().AutoHeight().Padding(0.f, 1.f)
+		[
+			SNew(STextBlock).ColorAndOpacity(FSlateColor::UseSubduedForeground())
+			.Text(FText::Format(LOCTEXT("RowInfo", "{0}  |  {1} dakikadir acik"),
+				FText::FromString(Entry.Machine), TeamPresence::Minutes(Now - Entry.StartedAt)))
+		];
+		TArray<FString> LevelList;
+		if (!Entry.Level.IsEmpty())
+		{
+			LevelList.Add(Entry.Level);
+		}
+		AddPackageLinks(Body, LOCTEXT("RowLevel", "Level"), LevelList);
+		AddPackageLinks(Body, LOCTEXT("RowModified", "Degistirdikleri"), Entry.Modified);
+		AddPackageLinks(Body, LOCTEXT("RowOpen", "Acik asset'ler"), Entry.Assets);
+
+		PanelList->AddSlot().AutoHeight().Padding(6.f, 2.f)
+		[
+			SNew(SExpandableArea)
+			.InitiallyCollapsed(!ExpandedKeys.Contains(Key))
+			.OnAreaExpansionChanged_Lambda([this, Key](bool bExpanded)
+			{
+				if (bExpanded) { ExpandedKeys.Add(Key); } else { ExpandedKeys.Remove(Key); }
+			})
+			.HeaderContent()
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 0.f, 8.f, 0.f)
+				[
+					SNew(SImage)
+					.Image(FAppStyle::GetBrush(TEXT("Icons.FilledCircle")))
+					.DesiredSizeOverride(FVector2D(10.f, 10.f))
+					.ColorAndOpacity(TeamPresence::PersonColor(Key))
+				]
+				+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
+				[
+					SNew(STextBlock)
+					.Font(FCoreStyle::GetDefaultFontStyle("Bold", 10))
+					.Text(FText::FromString(Entry.Name + (bIsMe ? TEXT(" (sen)") : TEXT(""))))
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.f, 0.f, 0.f, 0.f)
+				[
+					SNew(STextBlock).Text(Status).ColorAndOpacity(StatusColor)
+				]
+			]
+			.BodyContent()
+			[
+				SNew(SBox).Padding(FMargin(18.f, 2.f, 4.f, 6.f))[ Body ]
+			]
+		];
+	}
+
+	// A caption and one clickable line per package; clicking selects it in the Content Browser.
+	static void AddPackageLinks(const TSharedRef<SVerticalBox>& Body, const FText& Caption, const TArray<FString>& Packages)
+	{
+		if (Packages.IsEmpty())
+		{
+			return;
+		}
+		Body->AddSlot().AutoHeight().Padding(0.f, 4.f, 0.f, 1.f)
+		[
+			SNew(STextBlock).Text(Caption).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9))
+		];
+		for (const FString& Package : Packages)
+		{
+			Body->AddSlot().AutoHeight().Padding(8.f, 0.f)
+			[
+				SNew(SHyperlink)
+				.Text(FText::FromString(TeamPresence::ShortName(Package)))
+				.ToolTipText(FText::FromString(Package))
+				.OnNavigate_Lambda([Package]()
+				{
+					TArray<FAssetData> Assets;
+					IAssetRegistry::GetChecked().GetAssetsByPackageName(FName(*Package), Assets);
+					if (Assets.Num() > 0)
+					{
+						FModuleManager::LoadModuleChecked<FContentBrowserModule>(TEXT("ContentBrowser")).Get().SyncBrowserToAssets(Assets);
+					}
+				})
+			];
+		}
+	}
+
+	// ---------------------------------------------------------------- viewport label
+
+	TSharedPtr<SWidget> ViewportLabel;
+	TWeakPtr<SLevelViewport> LabelViewport;
+
+	// The viewport can be rebuilt (layout change), so re-check every tick and move the label along.
+	void AttachViewportLabel()
+	{
+		FLevelEditorModule* LevelEditor = FModuleManager::GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor"));
+		const TSharedPtr<SLevelViewport> Viewport = LevelEditor ? LevelEditor->GetFirstActiveLevelViewport() : nullptr;
+		if (!Viewport.IsValid() || Viewport == LabelViewport.Pin())
+		{
+			return;
+		}
+		DetachViewportLabel();
+
+		TWeakPtr<bool> WeakAlive = Alive;
+		ViewportLabel = SNew(SBox)
+			.HAlign(HAlign_Right)
+			.VAlign(VAlign_Top)
+			.Padding(FMargin(0.f, 44.f, 12.f, 0.f))
+			.Visibility_Lambda([this, WeakAlive]()
+			{
+				return (WeakAlive.IsValid() && !ViewportLabelText().IsEmpty()) ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
+			})
+			[
+				SNew(SBorder)
+				.BorderImage(FAppStyle::GetBrush(TEXT("WhiteBrush")))
+				.BorderBackgroundColor(FLinearColor(0.f, 0.f, 0.f, 0.65f))
+				.Padding(FMargin(10.f, 5.f))
+				[
+					SNew(STextBlock)
+					.Text_Lambda([this, WeakAlive]() { return WeakAlive.IsValid() ? ViewportLabelText() : FText::GetEmpty(); })
+					.ColorAndOpacity_Lambda([this, WeakAlive]()
+					{
+						return (WeakAlive.IsValid() && ViewportLevelModifiedByOther()) ? FSlateColor(FLinearColor(1.f, 0.45f, 0.3f)) : FSlateColor(FLinearColor::White);
+					})
+				]
+			];
+		Viewport->AddOverlayWidget(ViewportLabel.ToSharedRef());
+		LabelViewport = Viewport;
+	}
+
+	void DetachViewportLabel()
+	{
+		if (const TSharedPtr<SLevelViewport> Viewport = LabelViewport.Pin())
+		{
+			if (ViewportLabel.IsValid())
+			{
+				Viewport->RemoveOverlayWidget(ViewportLabel.ToSharedRef());
+			}
+		}
+		ViewportLabel.Reset();
+		LabelViewport.Reset();
+	}
+
+	FText ViewportLabelText() const
+	{
+		const FString Level = CurrentLevel();
+		if (Level.IsEmpty())
+		{
+			return FText::GetEmpty();
+		}
+		TArray<FString> Names;
+		TArray<FString> Editing;
+		for (const TeamPresence::FEntry& Other : Others)
+		{
+			if (Other.Level == Level)
+			{
+				Names.Add(Other.Name);
+				if (Other.Modified.Contains(Level))
+				{
+					Editing.Add(Other.Name);
+				}
+			}
+		}
+		if (Names.IsEmpty())
+		{
+			return FText::GetEmpty();
+		}
+		FString Text = FString::Join(Names, TEXT(", ")) + TEXT(" de bu level'da");
+		if (!Editing.IsEmpty())
+		{
+			Text += TEXT("  -  ") + FString::Join(Editing, TEXT(", ")) + TEXT(" DEGISTIRIYOR");
+		}
+		return FText::FromString(Text);
+	}
+
+	bool ViewportLevelModifiedByOther() const
+	{
+		const FString Level = CurrentLevel();
+		return !Level.IsEmpty() && Others.ContainsByPredicate([&Level](const TeamPresence::FEntry& Other)
+		{
+			return Other.Level == Level && Other.Modified.Contains(Level);
+		});
+	}
+
 	// ---------------------------------------------------------------- toolbar
 
 	void RegisterMenus()
@@ -892,6 +1223,42 @@ private:
 			FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("Icons.GroupActors")));
 		Entry.StyleNameOverride = TEXT("CalloutToolbar"); // show the label next to the icon
 		Section.AddEntry(Entry);
+
+		// Status bar: "3 kisi aktif", click opens the team panel.
+		UToolMenu* StatusBar = UToolMenus::Get()->ExtendMenu(TEXT("LevelEditor.StatusBar.ToolBar"));
+		FToolMenuSection& StatusSection = StatusBar->FindOrAddSection(TEXT("TeamPresence"));
+		StatusSection.AddEntry(FToolMenuEntry::InitWidget(TEXT("TeamPresenceStatus"),
+			SNew(SButton)
+			.ButtonStyle(FAppStyle::Get(), TEXT("SimpleButton"))
+			.ToolTipText_Lambda([this]() { return ButtonTooltip(); })
+			.OnClicked_Lambda([]()
+			{
+				FGlobalTabmanager::Get()->TryInvokeTab(TeamPresence::PanelTabName);
+				return FReply::Handled();
+			})
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 0.f, 4.f, 0.f)
+				[
+					SNew(SImage)
+					.Image(FAppStyle::GetBrush(TEXT("Icons.FilledCircle")))
+					.DesiredSizeOverride(FVector2D(8.f, 8.f))
+					.ColorAndOpacity_Lambda([this]()
+					{
+						return (bOnline && LastError.IsEmpty()) ? FSlateColor(FLinearColor(0.3f, 0.9f, 0.4f)) : FSlateColor(FLinearColor(1.f, 0.35f, 0.3f));
+					})
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+				[
+					SNew(STextBlock).Text_Lambda([this]()
+					{
+						return IsConfigured() && User()->bEnabled
+							? FText::Format(LOCTEXT("StatusPeople", "{0} kisi aktif"), FText::AsNumber(Others.Num() + 1))
+							: ButtonLabel();
+					})
+				]
+			],
+			FText::GetEmpty()));
 	}
 
 	FText ButtonLabel() const
@@ -1000,6 +1367,12 @@ private:
 		}
 
 		FToolMenuSection& Actions = Menu->AddSection(TEXT("Actions"), LOCTEXT("ActionsHeader", "Islemler"));
+		Actions.AddMenuEntry(TEXT("OpenPanel"), LOCTEXT("OpenPanel", "Takim panelini ac"), FText(),
+			FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("Icons.GroupActors")),
+			FUIAction(FExecuteAction::CreateLambda([]
+			{
+				FGlobalTabmanager::Get()->TryInvokeTab(TeamPresence::PanelTabName);
+			})));
 		Actions.AddMenuEntry(TEXT("Refresh"), LOCTEXT("Refresh", "Simdi yenile"), FText(),
 			FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("Icons.Refresh")),
 			FUIAction(FExecuteAction::CreateLambda([this]

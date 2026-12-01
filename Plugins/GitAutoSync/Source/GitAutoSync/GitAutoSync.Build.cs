@@ -15,7 +15,9 @@ public class GitAutoSync : ModuleRules
 			"Slate",
 			"SlateCore",
 			"UnrealEd",
-			"MainFrame"
+			"MainFrame",
+			"Projects",
+			"ToolMenus"
 		});
 	}
 }

@@ -10,8 +10,23 @@
 // Both prompts can be switched off per user: Editor Preferences > Plugins > Git Auto Sync.
 // git.exe is looked up on PATH, in the usual Git for Windows folders, then in GitHub Desktop's bundled copy;
 // if none is found the editor says so once at startup.
+// The pull / push / conflict questions use a project-styled dialog (Resources/Crab.png).
+// Status bar: "main · 2 geride · 1 ileride · 3 degisiklik", refreshed in the background every 2 minutes.
 
 #include "GitAutoSyncSettings.h"
+#include "Interfaces/IPluginManager.h"
+#include "Async/Async.h"
+#include "Containers/Ticker.h"
+#include "ToolMenus.h"
+#include "Styling/AppStyle.h"
+#include "Styling/CoreStyle.h"
+#include "Styling/SlateBrush.h"
+#include "Brushes/SlateImageBrush.h"
+#include "Widgets/SNullWidget.h"
+#include "Widgets/Images/SImage.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SScrollBox.h"
 #include "Modules/ModuleManager.h"
 #include "Interfaces/IMainFrameModule.h"
 #include "Misc/MessageDialog.h"
@@ -201,6 +216,183 @@ namespace GitAutoSync
 		return Lines.Num() > 0 ? Lines[0].TrimStartAndEnd() : FString(TEXT("?"));
 	}
 
+	// ------------------------------------------------------------------ styled dialog
+
+	static const FLinearColor CrabOrange(0.82f, 0.18f, 0.045f);   // #E8743B in linear space
+	static const FLinearColor ConflictRed(1.f, 0.25f, 0.2f);
+
+	static const FSlateBrush* CrabBrush()
+	{
+		static TUniquePtr<FSlateImageBrush> Brush;
+		if (!Brush.IsValid())
+		{
+			const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("GitAutoSync"));
+			const FString Path = Plugin.IsValid() ? FPaths::Combine(Plugin->GetBaseDir(), TEXT("Resources/Crab.png")) : FString();
+			if (Path.IsEmpty() || !IFileManager::Get().FileExists(*Path))
+			{
+				return nullptr;
+			}
+			Brush = MakeUnique<FSlateImageBrush>(FPaths::ConvertRelativePathToFull(Path), FVector2D(48.f, 48.f));
+		}
+		return Brush.Get();
+	}
+
+	// Modal dialog in the project's colors. Returns the index of the clicked button, or CloseIndex when
+	// the window is closed with X. The first button is drawn as the primary one.
+	static int32 ShowDialog(const FText& Title, const FText& Message, const TArray<FString>& ListLines,
+		const FLinearColor& ListColor, const TArray<FText>& Buttons, int32 CloseIndex)
+	{
+		TSharedRef<int32> Result = MakeShared<int32>(CloseIndex);
+		TSharedPtr<SWindow> WindowPtr;
+
+		TSharedRef<SVerticalBox> ListBox = SNew(SVerticalBox);
+		for (const FString& Line : ListLines)
+		{
+			ListBox->AddSlot().AutoHeight().Padding(0.f, 1.f)
+			[
+				SNew(STextBlock)
+				.Text(FText::FromString(Line))
+				.ColorAndOpacity(ListColor)
+				.Font(FCoreStyle::GetDefaultFontStyle("Mono", 9))
+			];
+		}
+
+		TSharedRef<SHorizontalBox> ButtonRow = SNew(SHorizontalBox);
+		for (int32 Index = 0; Index < Buttons.Num(); ++Index)
+		{
+			ButtonRow->AddSlot().AutoWidth().Padding(6.f, 0.f, 0.f, 0.f)
+			[
+				SNew(SButton)
+				.ButtonStyle(FAppStyle::Get(), Index == 0 ? TEXT("PrimaryButton") : TEXT("Button"))
+				.ContentPadding(FMargin(14.f, 6.f))
+				.Text(Buttons[Index])
+				.OnClicked_Lambda([Result, Index, &WindowPtr]()
+				{
+					*Result = Index;
+					if (WindowPtr.IsValid())
+					{
+						WindowPtr->RequestDestroyWindow();
+					}
+					return FReply::Handled();
+				})
+			];
+		}
+
+		const FSlateBrush* Crab = CrabBrush();
+		TSharedRef<SWindow> Window = SNew(SWindow)
+			.Title(Title)
+			.SizingRule(ESizingRule::Autosized)
+			.SupportsMinimize(false)
+			.SupportsMaximize(false)
+			[
+				SNew(SBox)
+				.WidthOverride(560.f)
+				[
+					SNew(SVerticalBox)
+					// Header: logo + title on the project color
+					+ SVerticalBox::Slot().AutoHeight()
+					[
+						SNew(SBorder)
+						.BorderImage(FAppStyle::GetBrush(TEXT("WhiteBrush")))
+						.BorderBackgroundColor(CrabOrange)
+						.Padding(FMargin(14.f, 10.f))
+						[
+							SNew(SHorizontalBox)
+							+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 0.f, 12.f, 0.f)
+							[
+								Crab ? StaticCastSharedRef<SWidget>(SNew(SImage).Image(Crab)) : SNullWidget::NullWidget
+							]
+							+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
+							[
+								SNew(STextBlock)
+								.Text(Title)
+								.Font(FCoreStyle::GetDefaultFontStyle("Bold", 14))
+								.ColorAndOpacity(FLinearColor::White)
+							]
+						]
+					]
+					// Message
+					+ SVerticalBox::Slot().AutoHeight().Padding(16.f, 14.f, 16.f, 8.f)
+					[
+						SNew(STextBlock).Text(Message).AutoWrapText(true)
+					]
+					// Optional list (commits / files)
+					+ SVerticalBox::Slot().AutoHeight().Padding(16.f, 0.f, 16.f, 8.f)
+					[
+						SNew(SBorder)
+						.Visibility(ListLines.Num() > 0 ? EVisibility::Visible : EVisibility::Collapsed)
+						.BorderImage(FAppStyle::GetBrush(TEXT("Brushes.Recessed")))
+						.Padding(8.f)
+						[
+							SNew(SBox)
+							.MaxDesiredHeight(220.f)
+							[
+								SNew(SScrollBox) + SScrollBox::Slot()[ ListBox ]
+							]
+						]
+					]
+					// Buttons
+					+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Right).Padding(16.f, 6.f, 16.f, 14.f)
+					[
+						ButtonRow
+					]
+				]
+			];
+		WindowPtr = Window;
+
+		TSharedPtr<SWindow> Parent;
+		if (FModuleManager::Get().IsModuleLoaded(TEXT("MainFrame")))
+		{
+			Parent = FModuleManager::GetModuleChecked<IMainFrameModule>(TEXT("MainFrame")).GetParentWindow();
+		}
+		FSlateApplication::Get().AddModalWindow(Window, Parent);
+		WindowPtr.Reset();
+		return *Result;
+	}
+
+	// ------------------------------------------------------------------ status bar info
+
+	struct FRepoStatus
+	{
+		bool bValid = false;
+		FString Branch;
+		int32 Behind = 0;
+		int32 Ahead = 0;
+		int32 Changed = 0;
+		FDateTime CheckedAt;
+	};
+
+	// Runs on a worker thread. --no-optional-locks keeps `status` from taking the index lock,
+	// so it can't collide with a commit running on the game thread.
+	static FRepoStatus ReadRepoStatus()
+	{
+		FRepoStatus Status;
+		if (GitPath().IsEmpty() || !RunGit(TEXT("--no-optional-locks fetch -q")).bLaunched)
+		{
+			return Status;
+		}
+		const FGitResult Branch = RunGit(TEXT("rev-parse --abbrev-ref HEAD"));
+		if (!Branch.Ok())
+		{
+			return Status;
+		}
+		Status.bValid = true;
+		Status.Branch = Branch.Out.TrimStartAndEnd();
+		const FGitResult Counts = RunGit(TEXT("rev-list --left-right --count HEAD...@{u}"));
+		if (Counts.Ok())
+		{
+			FString Left, Right;
+			if (Counts.Out.TrimStartAndEnd().Split(TEXT("\t"), &Left, &Right))
+			{
+				Status.Ahead = FCString::Atoi(*Left);
+				Status.Behind = FCString::Atoi(*Right);
+			}
+		}
+		Status.Changed = GitLines(TEXT("--no-optional-locks status --porcelain")).Num();
+		Status.CheckedAt = FDateTime::Now();
+		return Status;
+	}
+
 	static bool ShouldRun()
 	{
 		return GIsEditor && !IsRunningCommandlet() && !FApp::IsUnattended();
@@ -384,10 +576,35 @@ public:
 		IMainFrameModule& MainFrame = FModuleManager::LoadModuleChecked<IMainFrameModule>(TEXT("MainFrame"));
 		CanCloseHandle = MainFrame.RegisterCanCloseEditor(
 			IMainFrameModule::FMainFrameCanCloseEditor::CreateRaw(this, &FGitAutoSyncModule::OnCanCloseEditor));
+
+		// Status bar: branch and how far we are from GitHub.
+		Alive = MakeShared<bool>(true);
+		StatusTickHandle = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateRaw(this, &FGitAutoSyncModule::TickStatus), 2.0f);
+		UToolMenus::RegisterStartupCallback(
+			FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FGitAutoSyncModule::RegisterStatusBar));
 	}
 
 	virtual void ShutdownModule() override
 	{
+		Alive.Reset();
+		bClosing = true;
+		if (StatusTickHandle.IsValid())
+		{
+			FTSTicker::GetCoreTicker().RemoveTicker(StatusTickHandle);
+			StatusTickHandle.Reset();
+		}
+		// The worker runs code from this DLL; let it finish before the module goes away.
+		if (StatusFuture.IsValid())
+		{
+			StatusFuture.Wait();
+		}
+		if (UObjectInitialized() && UToolMenus::TryGet())
+		{
+			UToolMenus::UnRegisterStartupCallback(this);
+			UToolMenus::UnregisterOwner(this);
+		}
+
 		if (CanCloseHandle.IsValid() && FModuleManager::Get().IsModuleLoaded(TEXT("MainFrame")))
 		{
 			FModuleManager::GetModuleChecked<IMainFrameModule>(TEXT("MainFrame")).UnregisterCanCloseEditor(CanCloseHandle);
@@ -397,6 +614,101 @@ public:
 
 private:
 	FDelegateHandle CanCloseHandle;
+
+	// Status bar state
+	TSharedPtr<bool> Alive;
+	FTSTicker::FDelegateHandle StatusTickHandle;
+	TFuture<void> StatusFuture;
+	GitAutoSync::FRepoStatus RepoStatus;
+	bool bStatusInFlight = false;
+	bool bClosing = false;
+	double NextStatusRefresh = 0.0;
+
+	bool TickStatus(float)
+	{
+		if (bClosing || bStatusInFlight || FPlatformTime::Seconds() < NextStatusRefresh)
+		{
+			return true;
+		}
+		bStatusInFlight = true;
+		NextStatusRefresh = FPlatformTime::Seconds() + 120.0;
+
+		TWeakPtr<bool> WeakAlive = Alive;
+		StatusFuture = Async(EAsyncExecution::ThreadPool, [this, WeakAlive]()
+		{
+			GitAutoSync::FRepoStatus Status = GitAutoSync::ReadRepoStatus();
+			AsyncTask(ENamedThreads::GameThread, [this, WeakAlive, Status = MoveTemp(Status)]()
+			{
+				if (WeakAlive.IsValid())
+				{
+					RepoStatus = Status;
+					bStatusInFlight = false;
+				}
+			});
+		});
+		return true;
+	}
+
+	void RegisterStatusBar()
+	{
+		FToolMenuOwnerScoped OwnerScoped(this);
+		UToolMenu* StatusBar = UToolMenus::Get()->ExtendMenu(TEXT("LevelEditor.StatusBar.ToolBar"));
+		FToolMenuSection& Section = StatusBar->FindOrAddSection(TEXT("GitAutoSync"));
+		Section.AddEntry(FToolMenuEntry::InitWidget(TEXT("GitAutoSyncStatus"),
+			SNew(SButton)
+			.ButtonStyle(FAppStyle::Get(), TEXT("SimpleButton"))
+			.ToolTipText_Lambda([this]() { return StatusTooltip(); })
+			.OnClicked_Lambda([this]()
+			{
+				NextStatusRefresh = 0.0; // refresh now
+				return FReply::Handled();
+			})
+			[
+				SNew(STextBlock)
+				.Text_Lambda([this]() { return StatusText(); })
+				.ColorAndOpacity_Lambda([this]()
+				{
+					return RepoStatus.Behind > 0 ? FSlateColor(GitAutoSync::CrabOrange) : FSlateColor::UseForeground();
+				})
+			],
+			FText::GetEmpty()));
+	}
+
+	FText StatusText() const
+	{
+		if (!RepoStatus.bValid)
+		{
+			return bStatusInFlight ? LOCTEXT("StatusChecking", "git: kontrol ediliyor...") : LOCTEXT("StatusUnknown", "git: ?");
+		}
+		FString Text = RepoStatus.Branch;
+		if (RepoStatus.Behind > 0)
+		{
+			Text += FString::Printf(TEXT("  |  %d geride"), RepoStatus.Behind);
+		}
+		if (RepoStatus.Ahead > 0)
+		{
+			Text += FString::Printf(TEXT("  |  %d ileride"), RepoStatus.Ahead);
+		}
+		if (RepoStatus.Changed > 0)
+		{
+			Text += FString::Printf(TEXT("  |  %d degisiklik"), RepoStatus.Changed);
+		}
+		if (RepoStatus.Behind == 0 && RepoStatus.Ahead == 0 && RepoStatus.Changed == 0)
+		{
+			Text += TEXT("  |  guncel");
+		}
+		return FText::FromString(Text);
+	}
+
+	FText StatusTooltip() const
+	{
+		return FText::Format(LOCTEXT("StatusTooltip",
+			"geride: GitHub'da olup sende olmayan commit (editoru kapatip acinca pull sorulur)\n"
+			"ileride: sende olup GitHub'a push edilmemis commit\n"
+			"degisiklik: commit edilmemis dosya\n\n"
+			"Son kontrol: {0}. Tiklayinca hemen yenilenir."),
+			RepoStatus.bValid ? FText::FromString(RepoStatus.CheckedAt.ToString(TEXT("%H:%M"))) : LOCTEXT("Never", "-"));
+	}
 
 	void PullOnStartup()
 	{
@@ -415,14 +727,22 @@ private:
 			return;
 		}
 
-		const EAppReturnType::Type Answer = FMessageDialog::Open(EAppMsgType::YesNo,
-			FText::Format(LOCTEXT("AskPull",
-				"GitHub'da {0} yeni commit var. Simdi pull edilsin mi?\n\n"
-				"Evet: degisiklikleri cek, sonra projeyi ac\n"
-				"Hayir: yerel haliyle ac"),
-				FText::AsNumber(NewCommits)),
-			LOCTEXT("AskPullTitle", "Git Auto Sync"));
-		if (Answer != EAppReturnType::Yes)
+		TArray<FString> Commits = GitAutoSync::GitLines(TEXT("log --format=\"%an: %s  (%ar)\" HEAD..@{u}"));
+		if (Commits.Num() > 30)
+		{
+			const int32 Extra = Commits.Num() - 30;
+			Commits.SetNum(30);
+			Commits.Add(FString::Printf(TEXT("... ve %d commit daha"), Extra));
+		}
+
+		const int32 Choice = GitAutoSync::ShowDialog(
+			FText::Format(LOCTEXT("AskPullTitle", "GitHub'da {0} yeni commit var"), FText::AsNumber(NewCommits)),
+			LOCTEXT("AskPull", "Takim arkadaslarin su degisiklikleri push etmis. Proje acilmadan once cekilsin mi?"),
+			Commits, FLinearColor(0.85f, 0.85f, 0.85f),
+			{ LOCTEXT("PullYes", "Evet, pull et"),
+			  LOCTEXT("PullNo", "Hayir, yerel haliyle ac") },
+			/*CloseIndex*/ 1);
+		if (Choice != 0)
 		{
 			return;
 		}
@@ -472,24 +792,51 @@ private:
 			return true;
 		}
 
-		const EAppReturnType::Type Answer = FMessageDialog::Open(EAppMsgType::YesNoCancel,
-			LOCTEXT("AskPush",
-				"Kapatmadan once degisiklikler GitHub'a push edilsin mi?\n\n"
-				"Evet: hepsini kaydet, commit et, push et\n"
-				"Hayir: push etmeden kapat\n"
-				"Iptal: editoru kapatma"),
-			LOCTEXT("AskPushTitle", "Git Auto Sync"));
+		// Show what would go out: unsaved assets plus changed files.
+		TArray<FString> Lines;
+		TArray<UPackage*> Dirty;
+		FEditorFileUtils::GetDirtyPackages(Dirty);
+		for (const UPackage* Package : Dirty)
+		{
+			if (Package)
+			{
+				Lines.Add(Package->GetName() + TEXT("   (kaydedilmemis)"));
+			}
+		}
+		for (const FString& Path : GitAutoSync::LocalChangedFiles())
+		{
+			Lines.Add(Path);
+		}
+		Lines.Sort();
+		if (Lines.Num() > 40)
+		{
+			const int32 Extra = Lines.Num() - 40;
+			Lines.SetNum(40);
+			Lines.Add(FString::Printf(TEXT("... ve %d dosya daha"), Extra));
+		}
 
-		if (Answer == EAppReturnType::Cancel)
+		const int32 Choice = GitAutoSync::ShowDialog(
+			LOCTEXT("AskPushTitle", "GitHub'a gonderilsin mi?"),
+			LOCTEXT("AskPush", "Kapatmadan once degisikliklerin kaydedilip commit edilsin ve GitHub'a push edilsin mi?"),
+			Lines, FLinearColor(0.85f, 0.85f, 0.85f),
+			{ LOCTEXT("PushYes", "Commit ve push"),
+			  LOCTEXT("PushNo", "Push etmeden kapat"),
+			  LOCTEXT("PushCancel", "Editoru kapatma") },
+			/*CloseIndex*/ 2);
+
+		if (Choice == 2)
 		{
 			return false;
 		}
-		if (Answer == EAppReturnType::No)
+		if (Choice == 1)
 		{
 			return true;
 		}
 
-		return CommitAndPush();
+		bClosing = true; // stop background git while we commit
+		const bool bClose = CommitAndPush();
+		bClosing = bClose;
+		return bClose;
 	}
 
 	bool CommitAndPush()
@@ -514,30 +861,33 @@ private:
 			Overlap.Sort();
 			if (Overlap.Num() > 0)
 			{
-				FString List;
-				for (int32 Index = 0; Index < Overlap.Num() && Index < 15; ++Index)
+				TArray<FString> Lines;
+				for (int32 Index = 0; Index < Overlap.Num() && Index < 40; ++Index)
 				{
-					List += FString::Printf(TEXT("  - %s  (%s)\n"), *Overlap[Index], *GitAutoSync::LastRemoteAuthor(Overlap[Index]));
+					Lines.Add(FString::Printf(TEXT("%s   (%s)"), *Overlap[Index], *GitAutoSync::LastRemoteAuthor(Overlap[Index])));
 				}
-				if (Overlap.Num() > 15)
+				if (Overlap.Num() > 40)
 				{
-					List += FString::Printf(TEXT("  ... ve %d dosya daha\n"), Overlap.Num() - 15);
+					Lines.Add(FString::Printf(TEXT("... ve %d dosya daha"), Overlap.Num() - 40));
 				}
 
-				const EAppReturnType::Type Answer = FMessageDialog::Open(EAppMsgType::YesNoCancel,
+				const int32 Choice = GitAutoSync::ShowDialog(
+					LOCTEXT("ConflictAheadTitle", "Cakisma: ayni dosyalar degismis"),
 					FText::Format(LOCTEXT("ConflictAhead",
-						"Dikkat: senin degistirdigin {0} dosyayi baskasi da degistirip GitHub'a push etmis:\n\n{1}\n"
-						"Unreal dosyalari birlestirilemez; ikinizden birinin degisikligi kaybolur.\n\n"
-						"Evet: commit et ama push etme (kimin degisikliginin kalacagina birlikte karar verin)\n"
-						"Hayir: commit ve push yapmadan kapat\n"
-						"Iptal: editoru kapatma"),
-						FText::AsNumber(Overlap.Num()), FText::FromString(List)),
-					LOCTEXT("ConflictAheadTitle", "Git Auto Sync - Cakisma"));
-				if (Answer == EAppReturnType::Cancel)
+						"Senin degistirdigin {0} dosyayi baskasi da degistirip GitHub'a push etmis. "
+						"Unreal dosyalari birlestirilemez; push edersen ikinizden birinin isi kaybolur.\n\n"
+						"Kimin degisikliginin kalacagina birlikte karar verin."),
+						FText::AsNumber(Overlap.Num())),
+					Lines, GitAutoSync::ConflictRed,
+					{ LOCTEXT("ConflictCommitOnly", "Commit et, push etme"),
+					  LOCTEXT("ConflictSkip", "Commit etmeden kapat"),
+					  LOCTEXT("ConflictCancel", "Editoru kapatma") },
+					/*CloseIndex*/ 2);
+				if (Choice == 2)
 				{
 					return false;
 				}
-				if (Answer == EAppReturnType::No)
+				if (Choice == 1)
 				{
 					return true;
 				}
