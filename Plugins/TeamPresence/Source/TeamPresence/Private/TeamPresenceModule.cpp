@@ -60,8 +60,13 @@
 #include "IContentBrowserSingleton.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/Paths.h"
+#include "Misc/FileHelper.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformTime.h"
+#include "Audio.h"
+#include "Sound/SoundWaveProcedural.h"
+#include "Components/AudioComponent.h"
+#include "UObject/StrongObjectPtr.h"
 
 #if PLATFORM_WINDOWS
 #include "Windows/AllowWindowsPlatformTypes.h"
@@ -534,6 +539,11 @@ private:
 
 	bool Tick(float)
 	{
+		if (RecitationEndsAt > 0.0 && !IsReciting())
+		{
+			StopRecitation();
+		}
+
 		if (!User()->bEnabled || !IsConfigured())
 		{
 			if (bOnline)
@@ -1219,32 +1229,48 @@ private:
 	// ---------------------------------------------------------------- ayetel kursi
 
 	double RecitationEndsAt = 0.0; // FPlatformTime::Seconds() when the recording finishes
+	TStrongObjectPtr<USoundWaveProcedural> ActiveSound;
+	TWeakObjectPtr<UAudioComponent> ActiveAudioComponent;
+	bool bPlayingViaWinMM = false;
 
 	bool IsReciting() const
 	{
-		return FPlatformTime::Seconds() < RecitationEndsAt;
+		if (FPlatformTime::Seconds() >= RecitationEndsAt)
+		{
+			return false;
+		}
+		if (!bPlayingViaWinMM)
+		{
+			return ActiveAudioComponent.IsValid()
+				&& ActiveAudioComponent->IsPlaying()
+				&& ActiveAudioComponent->Sound == ActiveSound.Get();
+		}
+		return true;
 	}
 
 	static FString RecitationPath()
 	{
 		const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("TeamPresence"));
-		return Plugin.IsValid()
-			? FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Resources/AyetelKursi.wav"))
-			: FString();
+		if (Plugin.IsValid())
+		{
+			const FString PluginPath = FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Resources/AyetelKursi.wav"));
+			if (IFileManager::Get().FileExists(*PluginPath))
+			{
+				return PluginPath;
+			}
+		}
+		return FPaths::ConvertRelativePathToFull(FPaths::ProjectPluginsDir() / TEXT("TeamPresence/Resources/AyetelKursi.wav"));
 	}
 
-	// Length of a PCM wav in seconds, read from its header (byte rate at offset 28).
-	static double WavSeconds(const FString& Path)
+	static void NotifyRecitationError(const FString& Message)
 	{
-		TUniquePtr<FArchive> Reader(IFileManager::Get().CreateFileReader(*Path));
-		if (!Reader || Reader->TotalSize() < 44)
+		UE_LOG(LogTeamPresence, Warning, TEXT("%s"), *Message);
+		FNotificationInfo Info(FText::FromString(Message));
+		Info.ExpireDuration = 6.f;
+		if (TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info))
 		{
-			return 0.0;
+			Item->SetCompletionState(SNotificationItem::CS_Fail);
 		}
-		uint8 Header[44];
-		Reader->Serialize(Header, sizeof(Header));
-		const uint32 ByteRate = Header[28] | (Header[29] << 8) | (Header[30] << 16) | (uint32(Header[31]) << 24);
-		return ByteRate > 0 ? double(Reader->TotalSize() - 44) / ByteRate : 0.0;
 	}
 
 	void ToggleRecitation()
@@ -1254,29 +1280,76 @@ private:
 			StopRecitation();
 			return;
 		}
-#if PLATFORM_WINDOWS
+		StopRecitation();
+
 		const FString Path = RecitationPath();
-		const double Seconds = WavSeconds(Path);
-		if (Seconds <= 0.0 || !::PlaySoundW(*Path, nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT))
+		TArray<uint8> RawWaveData;
+		if (!FFileHelper::LoadFileToArray(RawWaveData, *Path) || RawWaveData.Num() < 44)
 		{
-			FNotificationInfo Info(FText::FromString(FString::Printf(TEXT("Ses dosyasi calinamadi: %s"), *Path)));
-			Info.ExpireDuration = 6.f;
-			if (TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info))
-			{
-				Item->SetCompletionState(SNotificationItem::CS_Fail);
-			}
+			NotifyRecitationError(FString::Printf(TEXT("Ses dosyasi bulunamadi veya okunamadi: %s"), *Path));
 			return;
 		}
-		RecitationEndsAt = FPlatformTime::Seconds() + Seconds;
+
+		FWaveModInfo WaveInfo;
+		FString WaveError;
+		if (!WaveInfo.ReadWaveInfo(RawWaveData.GetData(), RawWaveData.Num(), &WaveError)
+			|| !WaveInfo.pSamplesPerSec || !WaveInfo.pChannels || !WaveInfo.pAvgBytesPerSec
+			|| *WaveInfo.pAvgBytesPerSec == 0 || WaveInfo.SampleDataSize == 0 || !WaveInfo.SampleDataStart)
+		{
+			NotifyRecitationError(FString::Printf(TEXT("Ses dosyasi gecersiz (%s): %s"), *WaveError, *Path));
+			return;
+		}
+
+		const double Seconds = static_cast<double>(WaveInfo.SampleDataSize) / static_cast<double>(*WaveInfo.pAvgBytesPerSec);
+
+		// Play through Unreal's Audio Mixer first (avoids WinMM device/driver and MAX_PATH issues).
+		if (GEditor && (!WaveInfo.pFormatTag || *WaveInfo.pFormatTag == FWaveModInfo::WAVE_INFO_FORMAT_PCM)
+			&& (!WaveInfo.pBitsPerSample || *WaveInfo.pBitsPerSample == 16))
+		{
+			USoundWaveProcedural* Sound = NewObject<USoundWaveProcedural>(GetTransientPackage(), NAME_None, RF_Transient);
+			Sound->SetSampleRate(*WaveInfo.pSamplesPerSec);
+			Sound->NumChannels = *WaveInfo.pChannels;
+			Sound->Duration = static_cast<float>(Seconds);
+			Sound->SoundGroup = SOUNDGROUP_UI;
+			Sound->bLooping = false;
+			Sound->QueueAudio(WaveInfo.SampleDataStart, WaveInfo.SampleDataSize);
+
+			if (UAudioComponent* Component = GEditor->PlayPreviewSound(Sound))
+			{
+				ActiveSound.Reset(Sound);
+				ActiveAudioComponent = Component;
+				RecitationEndsAt = FPlatformTime::Seconds() + Seconds;
+				bPlayingViaWinMM = false;
+				return;
+			}
+		}
+
+#if PLATFORM_WINDOWS
+		FString PlatformPath = Path;
+		FPaths::MakePlatformFilename(PlatformPath);
+		if (::PlaySoundW(*PlatformPath, nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT))
+		{
+			RecitationEndsAt = FPlatformTime::Seconds() + Seconds;
+			bPlayingViaWinMM = true;
+			return;
+		}
 #endif
+		NotifyRecitationError(FString::Printf(TEXT("Ses dosyasi calinamadi: %s"), *Path));
 	}
 
 	void StopRecitation()
 	{
+		if (ActiveAudioComponent.IsValid() && ActiveAudioComponent->Sound == ActiveSound.Get() && ActiveAudioComponent->IsPlaying())
+		{
+			ActiveAudioComponent->Stop();
+		}
+		ActiveAudioComponent.Reset();
+		ActiveSound.Reset();
 #if PLATFORM_WINDOWS
-		if (RecitationEndsAt > 0.0)
+		if (bPlayingViaWinMM)
 		{
 			::PlaySoundW(nullptr, nullptr, 0);
+			bPlayingViaWinMM = false;
 		}
 #endif
 		RecitationEndsAt = 0.0;
