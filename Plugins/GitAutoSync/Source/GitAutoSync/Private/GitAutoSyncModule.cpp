@@ -12,6 +12,7 @@
 // if none is found the editor says so once at startup.
 // The pull / push / conflict questions use a project-styled dialog (Resources/Crab.png).
 // Status bar: "main · 2 geride · 1 ileride · 3 degisiklik", refreshed in the background every 2 minutes.
+// Content Browser tooltip: who last changed the asset in git, when, and the commit title.
 
 #include "GitAutoSyncSettings.h"
 #include "Interfaces/IPluginManager.h"
@@ -27,6 +28,8 @@
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SScrollBox.h"
+#include "ContentBrowserModule.h"
+#include "AssetRegistry/AssetData.h"
 #include "Modules/ModuleManager.h"
 #include "Interfaces/IMainFrameModule.h"
 #include "Misc/MessageDialog.h"
@@ -352,6 +355,63 @@ namespace GitAutoSync
 
 	// ------------------------------------------------------------------ status bar info
 
+	struct FLastChange
+	{
+		FString Author;
+		int64 Time = 0; // unix seconds
+		FString Subject;
+	};
+
+	// "Content/Maps/L.umap" -> "/Game/Maps/L"; empty for anything that isn't an asset.
+	static FString PathToPackage(const FString& Path)
+	{
+		FString Clean = Path.TrimStartAndEnd().TrimQuotes();
+		if (!Clean.StartsWith(TEXT("Content/")) || !(Clean.EndsWith(TEXT(".uasset")) || Clean.EndsWith(TEXT(".umap"))))
+		{
+			return FString();
+		}
+		Clean = FPaths::GetBaseFilename(Clean, /*bRemovePath*/ false);
+		return TEXT("/Game/") + Clean.RightChop(8);
+	}
+
+	// One pass over the history of Content/: the first time a file shows up is its newest commit.
+	static TMap<FString, FLastChange> ReadHistory()
+	{
+		TMap<FString, FLastChange> History;
+		FLastChange Current;
+		for (const FString& Line : GitLines(TEXT("log --format=@@%an%x1f%at%x1f%s --name-only -- Content")))
+		{
+			if (Line.StartsWith(TEXT("@@")))
+			{
+				TArray<FString> Parts;
+				Line.RightChop(2).ParseIntoArray(Parts, TEXT("\x1f"), /*CullEmpty*/ false);
+				Current = FLastChange();
+				if (Parts.Num() >= 3)
+				{
+					Current.Author = Parts[0];
+					Current.Time = FCString::Atoi64(*Parts[1]);
+					Current.Subject = Parts[2];
+				}
+				continue;
+			}
+			const FString Package = PathToPackage(Line);
+			if (!Package.IsEmpty() && !History.Contains(Package))
+			{
+				History.Add(Package, Current);
+			}
+		}
+		return History;
+	}
+
+	static FString Ago(int64 Time)
+	{
+		const int64 Seconds = FMath::Max<int64>(0, FDateTime::UtcNow().ToUnixTimestamp() - Time);
+		if (Seconds < 60) { return TEXT("az once"); }
+		if (Seconds < 3600) { return FString::Printf(TEXT("%lld dk once"), Seconds / 60); }
+		if (Seconds < 86400) { return FString::Printf(TEXT("%lld saat once"), Seconds / 3600); }
+		return FString::Printf(TEXT("%lld gun once"), Seconds / 86400);
+	}
+
 	struct FRepoStatus
 	{
 		bool bValid = false;
@@ -360,6 +420,8 @@ namespace GitAutoSync
 		int32 Ahead = 0;
 		int32 Changed = 0;
 		FDateTime CheckedAt;
+		TMap<FString, FLastChange> History; // package name -> newest commit touching it
+		TSet<FString> LocalChanged;         // packages with uncommitted changes here
 	};
 
 	// Runs on a worker thread. --no-optional-locks keeps `status` from taking the index lock,
@@ -388,7 +450,17 @@ namespace GitAutoSync
 				Status.Behind = FCString::Atoi(*Right);
 			}
 		}
-		Status.Changed = GitLines(TEXT("--no-optional-locks status --porcelain")).Num();
+		const TArray<FString> Porcelain = GitLines(TEXT("--no-optional-locks status --porcelain --untracked-files=all"));
+		Status.Changed = Porcelain.Num();
+		for (const FString& Line : Porcelain)
+		{
+			const FString Package = Line.Len() > 3 ? PathToPackage(Line.Mid(3)) : FString();
+			if (!Package.IsEmpty())
+			{
+				Status.LocalChanged.Add(Package);
+			}
+		}
+		Status.History = ReadHistory();
 		Status.CheckedAt = FDateTime::Now();
 		return Status;
 	}
@@ -581,6 +653,11 @@ public:
 		Alive = MakeShared<bool>(true);
 		StatusTickHandle = FTSTicker::GetCoreTicker().AddTicker(
 			FTickerDelegate::CreateRaw(this, &FGitAutoSyncModule::TickStatus), 2.0f);
+		FContentBrowserModule& ContentBrowser = FModuleManager::LoadModuleChecked<FContentBrowserModule>(TEXT("ContentBrowser"));
+		HistoryTooltipHandle = ContentBrowser.AddAssetViewExtraStateGenerator(FAssetViewExtraStateGenerator(
+			FOnGenerateAssetViewExtraStateIndicators::CreateLambda([](const FAssetData&) { return SNullWidget::NullWidget; }),
+			FOnGenerateAssetViewExtraStateIndicators::CreateRaw(this, &FGitAutoSyncModule::MakeHistoryTooltip)));
+
 		UToolMenus::RegisterStartupCallback(
 			FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FGitAutoSyncModule::RegisterStatusBar));
 	}
@@ -598,6 +675,14 @@ public:
 		if (StatusFuture.IsValid())
 		{
 			StatusFuture.Wait();
+		}
+		if (HistoryTooltipHandle.IsValid())
+		{
+			if (FContentBrowserModule* ContentBrowser = FModuleManager::GetModulePtr<FContentBrowserModule>(TEXT("ContentBrowser")))
+			{
+				ContentBrowser->RemoveAssetViewExtraStateGenerator(HistoryTooltipHandle);
+			}
+			HistoryTooltipHandle.Reset();
 		}
 		if (UObjectInitialized() && UToolMenus::TryGet())
 		{
@@ -647,6 +732,37 @@ private:
 			});
 		});
 		return true;
+	}
+
+	FDelegateHandle HistoryTooltipHandle;
+
+	// Content Browser tooltip: "Son degisiklik: Ali, 2 saat once" + commit title.
+	TSharedRef<SWidget> MakeHistoryTooltip(const FAssetData& AssetData)
+	{
+		const FString Package = AssetData.PackageName.ToString();
+		TWeakPtr<bool> WeakAlive = Alive;
+		return SNew(STextBlock)
+			.Text_Lambda([this, WeakAlive, Package]() { return WeakAlive.IsValid() ? HistoryText(Package) : FText::GetEmpty(); })
+			.Visibility_Lambda([this, WeakAlive, Package]()
+			{
+				return (WeakAlive.IsValid() && (RepoStatus.History.Contains(Package) || RepoStatus.LocalChanged.Contains(Package)))
+					? EVisibility::Visible : EVisibility::Collapsed;
+			});
+	}
+
+	FText HistoryText(const FString& Package) const
+	{
+		FString Text;
+		if (const GitAutoSync::FLastChange* Change = RepoStatus.History.Find(Package))
+		{
+			Text = FString::Printf(TEXT("Son degisiklik: %s, %s\n\"%s\""),
+				*Change->Author, *GitAutoSync::Ago(Change->Time), *Change->Subject);
+		}
+		if (RepoStatus.LocalChanged.Contains(Package))
+		{
+			Text += (Text.IsEmpty() ? TEXT("") : TEXT("\n")) + FString(TEXT("Sende commit edilmemis degisiklik var"));
+		}
+		return FText::FromString(Text);
 	}
 
 	void RegisterStatusBar()

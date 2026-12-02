@@ -22,7 +22,14 @@ public class TeamPresence : ModuleRules
 			"Json",
 			"ContentBrowser",
 			"AssetRegistry",
-			"LevelEditor"
+			"LevelEditor",
+			"Projects"
 		});
+
+		// PlaySound for the Ayetel Kursi button.
+		if (Target.Platform == UnrealTargetPlatform.Win64)
+		{
+			PublicSystemLibraries.Add("winmm.lib");
+		}
 	}
 }

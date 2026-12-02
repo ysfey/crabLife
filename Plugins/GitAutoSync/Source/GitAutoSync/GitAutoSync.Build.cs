@@ -17,7 +17,9 @@ public class GitAutoSync : ModuleRules
 			"UnrealEd",
 			"MainFrame",
 			"Projects",
-			"ToolMenus"
+			"ToolMenus",
+			"ContentBrowser",
+			"AssetRegistry"
 		});
 	}
 }

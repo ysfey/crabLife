@@ -58,6 +58,16 @@
 #include "SLevelViewport.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "IContentBrowserSingleton.h"
+#include "Interfaces/IPluginManager.h"
+#include "Misc/Paths.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformTime.h"
+
+#if PLATFORM_WINDOWS
+#include "Windows/AllowWindowsPlatformTypes.h"
+#include <mmsystem.h>
+#include "Windows/HideWindowsPlatformTypes.h"
+#endif
 
 #define LOCTEXT_NAMESPACE "TeamPresence"
 
@@ -195,6 +205,7 @@ public:
 	{
 		// Pending HTTP callbacks check this and do nothing once the module is gone.
 		Alive.Reset();
+		StopRecitation();
 
 		if (TickHandle.IsValid())
 		{
@@ -1205,6 +1216,72 @@ private:
 		});
 	}
 
+	// ---------------------------------------------------------------- ayetel kursi
+
+	double RecitationEndsAt = 0.0; // FPlatformTime::Seconds() when the recording finishes
+
+	bool IsReciting() const
+	{
+		return FPlatformTime::Seconds() < RecitationEndsAt;
+	}
+
+	static FString RecitationPath()
+	{
+		const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("TeamPresence"));
+		return Plugin.IsValid()
+			? FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir() / TEXT("Resources/AyetelKursi.wav"))
+			: FString();
+	}
+
+	// Length of a PCM wav in seconds, read from its header (byte rate at offset 28).
+	static double WavSeconds(const FString& Path)
+	{
+		TUniquePtr<FArchive> Reader(IFileManager::Get().CreateFileReader(*Path));
+		if (!Reader || Reader->TotalSize() < 44)
+		{
+			return 0.0;
+		}
+		uint8 Header[44];
+		Reader->Serialize(Header, sizeof(Header));
+		const uint32 ByteRate = Header[28] | (Header[29] << 8) | (Header[30] << 16) | (uint32(Header[31]) << 24);
+		return ByteRate > 0 ? double(Reader->TotalSize() - 44) / ByteRate : 0.0;
+	}
+
+	void ToggleRecitation()
+	{
+		if (IsReciting())
+		{
+			StopRecitation();
+			return;
+		}
+#if PLATFORM_WINDOWS
+		const FString Path = RecitationPath();
+		const double Seconds = WavSeconds(Path);
+		if (Seconds <= 0.0 || !::PlaySoundW(*Path, nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT))
+		{
+			FNotificationInfo Info(FText::FromString(FString::Printf(TEXT("Ses dosyasi calinamadi: %s"), *Path)));
+			Info.ExpireDuration = 6.f;
+			if (TSharedPtr<SNotificationItem> Item = FSlateNotificationManager::Get().AddNotification(Info))
+			{
+				Item->SetCompletionState(SNotificationItem::CS_Fail);
+			}
+			return;
+		}
+		RecitationEndsAt = FPlatformTime::Seconds() + Seconds;
+#endif
+	}
+
+	void StopRecitation()
+	{
+#if PLATFORM_WINDOWS
+		if (RecitationEndsAt > 0.0)
+		{
+			::PlaySoundW(nullptr, nullptr, 0);
+		}
+#endif
+		RecitationEndsAt = 0.0;
+	}
+
 	// ---------------------------------------------------------------- toolbar
 
 	void RegisterMenus()
@@ -1223,6 +1300,22 @@ private:
 			FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("Icons.GroupActors")));
 		Entry.StyleNameOverride = TEXT("CalloutToolbar"); // show the label next to the icon
 		Section.AddEntry(Entry);
+
+		// Ayetel Kursi: one click plays the recitation, a second click stops it.
+		FToolMenuEntry Recite = FToolMenuEntry::InitToolBarButton(
+			TEXT("TeamPresenceAyetelKursi"),
+			FUIAction(FExecuteAction::CreateRaw(this, &FTeamPresenceModule::ToggleRecitation)),
+			TAttribute<FText>::CreateLambda([this]() { return FText::FromString(IsReciting() ? TEXT("Durdur") : TEXT("Ayetel Kursi")); }),
+			TAttribute<FText>::CreateLambda([this]()
+			{
+				return FText::FromString(IsReciting() ? TEXT("Okumayi durdur") : TEXT("Ayetel Kursi oku (Saud Al-Shuraim)"));
+			}),
+			TAttribute<FSlateIcon>::CreateLambda([this]()
+			{
+				return FSlateIcon(FAppStyle::GetAppStyleSetName(), IsReciting() ? TEXT("Icons.Toolbar.Stop") : TEXT("Icons.Toolbar.Play"));
+			}));
+		Recite.StyleNameOverride = TEXT("CalloutToolbar");
+		Section.AddEntry(Recite);
 
 		// Status bar: "3 kisi aktif", click opens the team panel.
 		UToolMenu* StatusBar = UToolMenus::Get()->ExtendMenu(TEXT("LevelEditor.StatusBar.ToolBar"));
