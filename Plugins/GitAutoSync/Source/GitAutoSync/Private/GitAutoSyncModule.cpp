@@ -40,6 +40,7 @@
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
 #include "FileHelpers.h"
 #include "Misc/FileHelper.h"
 #include "Framework/Application/SlateApplication.h"
@@ -240,13 +241,34 @@ namespace GitAutoSync
 		return Brush.Get();
 	}
 
+	static void RunTeamPresenceCommand(const TCHAR* CommandName)
+	{
+		if (!FModuleManager::Get().IsModuleLoaded(TEXT("TeamPresence")))
+		{
+			FModuleManager::Get().LoadModule(TEXT("TeamPresence"));
+		}
+		if (IConsoleObject* Obj = IConsoleManager::Get().FindConsoleObject(CommandName))
+		{
+			if (IConsoleCommand* Cmd = Obj->AsCommand())
+			{
+				Cmd->Execute(TArray<FString>(), nullptr, *GLog);
+			}
+		}
+	}
+
 	// Modal dialog in the project's colors. Returns the index of the clicked button, or CloseIndex when
 	// the window is closed with X. The first button is drawn as the primary one.
 	static int32 ShowDialog(const FText& Title, const FText& Message, const TArray<FString>& ListLines,
-		const FLinearColor& ListColor, const TArray<FText>& Buttons, int32 CloseIndex)
+		const FLinearColor& ListColor, const TArray<FText>& Buttons, int32 CloseIndex,
+		bool bWithRecitationControls = false)
 	{
 		TSharedRef<int32> Result = MakeShared<int32>(CloseIndex);
 		TSharedPtr<SWindow> WindowPtr;
+		TSharedRef<bool> bReciting = MakeShared<bool>(bWithRecitationControls);
+		if (bWithRecitationControls)
+		{
+			RunTeamPresenceCommand(TEXT("TeamPresence.PlayAyetelKursi"));
+		}
 
 		TSharedRef<SVerticalBox> ListBox = SNew(SVerticalBox);
 		for (const FString& Line : ListLines)
@@ -335,9 +357,36 @@ namespace GitAutoSync
 						]
 					]
 					// Buttons
-					+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Right).Padding(16.f, 6.f, 16.f, 14.f)
+					+ SVerticalBox::Slot().AutoHeight().Padding(16.f, 6.f, 16.f, 14.f)
 					[
-						ButtonRow
+						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+						[
+							SNew(SButton)
+							.Visibility(bWithRecitationControls ? EVisibility::Visible : EVisibility::Collapsed)
+							.ButtonStyle(FAppStyle::Get(), TEXT("Button"))
+							.ContentPadding(FMargin(12.f, 6.f))
+							.Text_Lambda([bReciting]()
+							{
+								return *bReciting
+									? LOCTEXT("StopAyetelKursi", "Ayetel Kursi Durdur")
+									: LOCTEXT("PlayAyetelKursi", "Ayetel Kursi Oku");
+							})
+							.OnClicked_Lambda([bReciting]()
+							{
+								*bReciting = !*bReciting;
+								RunTeamPresenceCommand(*bReciting ? TEXT("TeamPresence.PlayAyetelKursi") : TEXT("TeamPresence.StopAyetelKursi"));
+								return FReply::Handled();
+							})
+						]
+						+ SHorizontalBox::Slot().FillWidth(1.f)
+						[
+							SNullWidget::NullWidget
+						]
+						+ SHorizontalBox::Slot().AutoWidth()
+						[
+							ButtonRow
+						]
 					]
 				]
 			];
@@ -870,13 +919,18 @@ private:
 		const GitAutoSync::FGitResult Pull = GitAutoSync::RunGit(TEXT("pull --ff-only"));
 		if (!Pull.Ok())
 		{
-			FMessageDialog::Open(EAppMsgType::Ok,
-				FText::Format(LOCTEXT("PullFailed",
+			TArray<FString> ErrorLines;
+			Pull.Combined().ParseIntoArrayLines(ErrorLines, /*CullEmpty*/ true);
+			GitAutoSync::ShowDialog(
+				LOCTEXT("PullFailedTitle", "Git Auto Sync - Pull Basarisiz"),
+				LOCTEXT("PullFailed",
 					"Git pull basarisiz oldu. Proje yerel haliyle acildi.\n\n"
-					"Genelde sebep: commit edilmemis degisiklik ya da uzak repo ile ayrismis gecmis. "
-					"GitHub Desktop veya terminalden duzeltebilirsin.\n\n{0}"),
-					FText::FromString(Pull.Combined())),
-				LOCTEXT("PullFailedTitle", "Git Auto Sync"));
+					"Genelde sebep: commit edilmemis degisiklik, uzak repo ile ayrismis gecmis ya da acik eklenti DLL kilidi. "
+					"Editoru kapatip GitHub Desktop veya terminalden pull edebilirsin."),
+				ErrorLines, GitAutoSync::ConflictRed,
+				{ LOCTEXT("PullFailedOk", "Tamam") },
+				/*CloseIndex*/ 0,
+				/*bWithRecitationControls*/ true);
 		}
 	}
 
@@ -998,7 +1052,8 @@ private:
 					{ LOCTEXT("ConflictCommitOnly", "Commit et, push etme"),
 					  LOCTEXT("ConflictSkip", "Commit etmeden kapat"),
 					  LOCTEXT("ConflictCancel", "Editoru kapatma") },
-					/*CloseIndex*/ 2);
+					/*CloseIndex*/ 2,
+					/*bWithRecitationControls*/ true);
 				if (Choice == 2)
 				{
 					return false;
@@ -1079,14 +1134,20 @@ private:
 
 	bool AskCloseAfterFailure(const GitAutoSync::FGitResult& Failed)
 	{
-		const EAppReturnType::Type Answer = FMessageDialog::Open(EAppMsgType::YesNo,
-			FText::Format(LOCTEXT("PushFailed",
+		TArray<FString> ErrorLines;
+		Failed.Combined().ParseIntoArrayLines(ErrorLines, /*CullEmpty*/ true);
+		const int32 Choice = GitAutoSync::ShowDialog(
+			LOCTEXT("PushFailedTitle", "Git Auto Sync - Push Basarisiz"),
+			LOCTEXT("PushFailed",
 				"Push basarisiz oldu. Commit yerelde duruyor, kaybolmadi.\n"
-				"Uzak repoda yeni degisiklik varsa once pull edip sonra tekrar push et.\n\n{0}\n\n"
+				"Uzak repoda yeni degisiklik varsa once pull edip sonra tekrar push et.\n\n"
 				"Editor yine de kapatilsin mi?"),
-				FText::FromString(Failed.Combined())),
-			LOCTEXT("PushFailedTitle", "Git Auto Sync"));
-		return Answer == EAppReturnType::Yes;
+			ErrorLines, GitAutoSync::ConflictRed,
+			{ LOCTEXT("PushFailedClose", "Evet, editoru kapat"),
+			  LOCTEXT("PushFailedKeepOpen", "Hayir, acik kalsin") },
+			/*CloseIndex*/ 1,
+			/*bWithRecitationControls*/ true);
+		return Choice == 0;
 	}
 };
 

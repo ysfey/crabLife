@@ -63,6 +63,7 @@
 #include "Misc/FileHelper.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformTime.h"
+#include "HAL/IConsoleManager.h"
 #include "Audio.h"
 #include "Sound/SoundWaveProcedural.h"
 #include "Components/AudioComponent.h"
@@ -204,6 +205,18 @@ public:
 		BadgeHandle = ContentBrowser.AddAssetViewExtraStateGenerator(FAssetViewExtraStateGenerator(
 			FOnGenerateAssetViewExtraStateIndicators::CreateRaw(this, &FTeamPresenceModule::MakeBadgeIcon),
 			FOnGenerateAssetViewExtraStateIndicators::CreateRaw(this, &FTeamPresenceModule::MakeBadgeTooltip)));
+
+		PlayCommand = IConsoleManager::Get().RegisterConsoleCommand(
+			TEXT("TeamPresence.PlayAyetelKursi"),
+			TEXT("Ayetel Kursi okumasini baslatir."),
+			FConsoleCommandDelegate::CreateRaw(this, &FTeamPresenceModule::StartRecitation),
+			ECVF_Default);
+
+		StopCommand = IConsoleManager::Get().RegisterConsoleCommand(
+			TEXT("TeamPresence.StopAyetelKursi"),
+			TEXT("Ayetel Kursi okumasini durdurur."),
+			FConsoleCommandDelegate::CreateRaw(this, &FTeamPresenceModule::StopRecitation),
+			ECVF_Default);
 	}
 
 	virtual void ShutdownModule() override
@@ -211,6 +224,17 @@ public:
 		// Pending HTTP callbacks check this and do nothing once the module is gone.
 		Alive.Reset();
 		StopRecitation();
+
+		if (PlayCommand)
+		{
+			IConsoleManager::Get().UnregisterConsoleObject(PlayCommand);
+			PlayCommand = nullptr;
+		}
+		if (StopCommand)
+		{
+			IConsoleManager::Get().UnregisterConsoleObject(StopCommand);
+			StopCommand = nullptr;
+		}
 
 		if (TickHandle.IsValid())
 		{
@@ -262,6 +286,8 @@ private:
 	FDelegateHandle PackageSavedHandle;
 	FDelegateHandle PackageDirtyHandle;
 	FDelegateHandle BadgeHandle;
+	IConsoleCommand* PlayCommand = nullptr;
+	IConsoleCommand* StopCommand = nullptr;
 
 	int64 StartedAt = 0;
 	TSet<FString> SavedThisSession;   // /Game/ packages saved since the editor opened
@@ -1278,6 +1304,15 @@ private:
 		if (IsReciting())
 		{
 			StopRecitation();
+			return;
+		}
+		StartRecitation();
+	}
+
+	void StartRecitation()
+	{
+		if (IsReciting())
+		{
 			return;
 		}
 		StopRecitation();
