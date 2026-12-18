@@ -75,8 +75,8 @@ void UCrabLifeAudioSubsystem::OnWorldBeginPlay(UWorld& World)
     }
     ActorSpawnedHandle = World.AddOnActorSpawnedHandler(FOnActorSpawned::FDelegate::CreateUObject(
         this, &UCrabLifeAudioSubsystem::RegisterActor));
-    UE_LOG(LogCrabLifeAudio, Log, TEXT("Watching %d door/platform timelines, %d plates, %d scientists, %d vent pieces and %d drums"),
-        MovementSounds.Num(), Plates.Num(), Scientists.Num(), Vents.Num(), Drums.Num());
+    UE_LOG(LogCrabLifeAudio, Log, TEXT("Watching %d door/platform timelines, %d plates, %d scientists, %d vents, %d drums, %d lamps, %d computers and %d doners"),
+        MovementSounds.Num(), Plates.Num(), Scientists.Num(), Vents.Num(), Drums.Num(), Lamps.Sources.Num(), Computers.Sources.Num(), Doners.Sources.Num());
 }
 
 void UCrabLifeAudioSubsystem::Deinitialize()
@@ -90,9 +90,20 @@ void UCrabLifeAudioSubsystem::Deinitialize()
         Pawn->OnActorHit.RemoveDynamic(this, &UCrabLifeAudioSubsystem::OnCrabHit);
     }
     EndSound(VentLoop, true);
+    EndSound(CrabStepsLoop, true);
     EndSound(PossessionLoop, true);
     EndSound(BackgroundLoop, true);
-    for (FScientist& Scientist : Scientists) EndSound(Scientist.Voice, true);
+    EndSound(Lamps.Playback, true);
+    EndSound(Computers.Playback, true);
+    EndSound(Doners.Playback, true);
+    for (FScientist& Scientist : Scientists)
+    {
+        if (ACharacter* Actor = Scientist.Actor.Get())
+        {
+            Actor->ReceiveControllerChangedDelegate.RemoveDynamic(this, &UCrabLifeAudioSubsystem::OnScientistControllerChanged);
+        }
+        EndSound(Scientist.Voice, true);
+    }
     for (FMovementSound& Movement : MovementSounds) EndSound(Movement.Playback, true);
     bAudioActive = false;
     Super::Deinitialize();
@@ -137,11 +148,14 @@ void UCrabLifeAudioSubsystem::ScanActor(AActor& Actor)
         Plate.Trigger = Actor.FindComponentByClass<UBoxComponent>();
         Plate.bPressed = !Plate.Trigger.IsValid() && ReadFlag(Actor, TEXT("isPressed")).Get(false);
     }
-    if (IsScientist(&Actor))
+    ACharacter* Character = Cast<ACharacter>(&Actor);
+    if (Character && IsScientist(Character))
     {
         FScientist& Scientist = Scientists.AddDefaulted_GetRef();
-        Scientist.Actor = Cast<ACharacter>(&Actor);
+        Scientist.Actor = Character;
         Scientist.NextVoice = GetWorld()->GetTimeSeconds() + FMath::FRandRange(0.4f, 3.5f);
+        Scientist.bHasBeenPossessed = Character->IsPlayerControlled();
+        Character->ReceiveControllerChangedDelegate.AddUniqueDynamic(this, &UCrabLifeAudioSubsystem::OnScientistControllerChanged);
     }
     if (const AFMODAmbientSound* Sound = Cast<AFMODAmbientSound>(&Actor))
     {
@@ -159,6 +173,20 @@ void UCrabLifeAudioSubsystem::ScanActor(AActor& Actor)
         if (Mesh->GetFName() == TEXT("SM_RetroLab_ChemicalDrum"))
         {
             Drums.Add(Component);
+        }
+        else if (Mesh->GetFName() == TEXT("SM_RetroLab_FluorescentGrateLight") ||
+                 Mesh->GetFName() == TEXT("SM_RetroLab_FluorescentGrateLight6"))
+        {
+            Lamps.Sources.Add(Component);
+        }
+        else if (Mesh->GetFName() == TEXT("SM_RetroLab_MainframeMonitorWall") ||
+                 Mesh->GetFName() == TEXT("SM_RetroLab_LargeControlConsole"))
+        {
+            Computers.Sources.Add(Component);
+        }
+        else if (Mesh->GetFName() == TEXT("SM_Doner"))
+        {
+            Doners.Sources.Add(Component);
         }
         else if (Mesh->GetName().StartsWith(TEXT("SM_HL1_Duct_Duz")) ||
                  Mesh->GetFName() == TEXT("SM_Vent"))
@@ -265,16 +293,10 @@ void UCrabLifeAudioSubsystem::UpdatePlayer(APlayerController& Controller, APawn*
     {
         if (Previous) Previous->OnActorHit.RemoveDynamic(this, &UCrabLifeAudioSubsystem::OnCrabHit);
         if (IsCrab(Pawn)) Pawn->OnActorHit.AddUniqueDynamic(this, &UCrabLifeAudioSubsystem::OnCrabHit);
-        if (bScientist)
-        {
-            for (FScientist& Scientist : Scientists)
-            {
-                if (Scientist.Actor.Get() == Pawn) EndSound(Scientist.Voice, true);
-            }
-            if (IsCrab(Previous)) PlayOneShot(TEXT("Headcrab_Possesing_Sound"), Pawn->GetActorLocation());
-        }
+        if (bScientist && IsCrab(Previous)) PlayOneShot(TEXT("Headcrab_Possesing_Sound"), Pawn->GetActorLocation());
         EndSound(PossessionLoop);
         EndSound(VentLoop);
+        EndSound(CrabStepsLoop);
         PreviousPawn = Pawn;
         bWasGrounded = false;
         NextStep = 0;
@@ -357,10 +379,25 @@ void UCrabLifeAudioSubsystem::UpdateAmbience(AController* Controller, APawn* Paw
     if (!bPlacedBackground) SetLoop(BackgroundLoop, TEXT("General_Background_Sound"), Controller);
     SetLoop(VentLoop, TEXT("Vent_Background_Noise"), bInVent ? Pawn : nullptr);
     SetLoop(PossessionLoop, TEXT("While_Possesed"), bScientist ? Pawn : nullptr);
-    if (!Pawn || Now < NextAmbienceCheck) return;
+    if (!Pawn)
+    {
+        EndSound(Lamps.Playback);
+        Lamps.ActiveSource.Reset();
+        EndSound(Computers.Playback);
+        Computers.ActiveSource.Reset();
+        EndSound(Doners.Playback);
+        Doners.ActiveSource.Reset();
+        return;
+    }
+    if (Now < NextAmbienceCheck) return;
 
     NextAmbienceCheck = Now + 0.12;
-    const int32 Nearby = CountNearbyDrums(Pawn->GetActorLocation());
+    const FVector Location = Pawn->GetActorLocation();
+    UpdateProximitySound(Lamps, TEXT("Lamp"), Location);
+    UpdateProximitySound(Computers, TEXT("Computer_Hum"), Location);
+    UpdateProximitySound(Doners, TEXT("Kutsal_Doner"), Location, 500.0);
+
+    const int32 Nearby = CountNearbyDrums(Location);
     if (Nearby == 0 || Now < NextDrumTime) return;
 
     if (UFMODEvent* Event = FindEvent(TEXT("Barrel_Near_Sound")))
@@ -377,12 +414,50 @@ void UCrabLifeAudioSubsystem::UpdateAmbience(AController* Controller, APawn* Paw
     NextDrumTime = Now + FMath::FRandRange(0.46f, 0.81f);
 }
 
+void UCrabLifeAudioSubsystem::UpdateProximitySound(FProximitySound& Sound, FName EventName, FVector Location, double Radius)
+{
+    UStaticMeshComponent* Nearest = nullptr;
+    double NearestDistanceSquared = FMath::Square(Radius);
+    for (const auto& Weak : Sound.Sources)
+    {
+        UStaticMeshComponent* Component = Weak.Get();
+        if (!Component) continue;
+        const double DistanceSquared = FVector::DistSquared(Location, Component->Bounds.Origin);
+        if (DistanceSquared < NearestDistanceSquared)
+        {
+            NearestDistanceSquared = DistanceSquared;
+            Nearest = Component;
+        }
+    }
+    if (Sound.ActiveSource.Get() != Nearest || !Nearest)
+    {
+        EndSound(Sound.Playback);
+        Sound.ActiveSource = Nearest;
+    }
+    if (Nearest && !Sound.Playback.IsValid())
+    {
+        Sound.Playback = BeginAttached(EventName, *Nearest);
+    }
+}
+
+void UCrabLifeAudioSubsystem::OnScientistControllerChanged(APawn* Pawn, AController* OldController, AController* NewController)
+{
+    if (!Cast<APlayerController>(NewController)) return;
+    for (FScientist& State : Scientists)
+    {
+        if (State.Actor.Get() != Pawn) continue;
+        State.bHasBeenPossessed = true;
+        EndSound(State.Voice, true);
+        return;
+    }
+}
+
 void UCrabLifeAudioSubsystem::UpdateScientists(APawn* Pawn, double Now)
 {
     for (FScientist& State : Scientists)
     {
         ACharacter* Scientist = State.Actor.Get();
-        if (!Scientist) continue;
+        if (!Scientist || State.bHasBeenPossessed) continue;
         const bool bCanTalk = Pawn && Scientist != Pawn && !Scientist->IsPlayerControlled() &&
             !Scientist->IsHidden() && Scientist->GetVelocity().SizeSquared2D() < FMath::Square(24.0) &&
             FVector::DistSquared(Scientist->GetActorLocation(), Pawn->GetActorLocation()) < FMath::Square(1350.0);
@@ -405,6 +480,9 @@ void UCrabLifeAudioSubsystem::UpdateFootsteps(ACharacter& Character, bool bScien
     const FVector Location = Character.GetActorLocation();
     const FVector Velocity = Character.GetVelocity();
     const bool bGrounded = Move->IsMovingOnGround();
+    const bool bMoving = Velocity.SizeSquared2D() >= FMath::Square(18.0);
+    const bool bCrabWalking = IsCrab(&Character) && bGrounded && bMoving && !bInVent && !bCrabWasPouncing;
+    SetLoop(CrabStepsLoop, TEXT("Crab_Steps"), bCrabWalking ? &Character : nullptr);
     if (bScientist && bWasGrounded && !bGrounded && Velocity.Z > 40.0)
     {
         PlayOneShot(TEXT("Scientist_Jump"), Location);
@@ -413,19 +491,19 @@ void UCrabLifeAudioSubsystem::UpdateFootsteps(ACharacter& Character, bool bScien
 
     const double Distance = FVector::Dist2D(Location, PreviousStepLocation);
     PreviousStepLocation = Location;
-    if ((!bScientist && !bInVent) || !bGrounded || Velocity.SizeSquared2D() < FMath::Square(18.0) || Distance > 150.0)
+    if ((!bScientist && !bInVent) || !bGrounded || !bMoving || Distance > 150.0)
     {
         StepDistance = 0;
         return;
     }
 
     StepDistance += Distance;
-    if (StepDistance < (bInVent ? 51.0f : 94.0f) || Now < NextStepTime) return;
+    if (StepDistance < (bInVent ? 51.0f : 117.5f) || Now < NextStepTime) return;
 
     static const FName Steps[]{TEXT("Steps1"), TEXT("Steps2"), TEXT("Steps3")};
     PlayOneShot(bInVent ? FName(TEXT("Vent_walking")) : Steps[NextStep], Location);
     if (!bInVent) NextStep = (NextStep + 1) % UE_ARRAY_COUNT(Steps);
-    NextStepTime = Now + (bInVent ? 0.16 : 0.20);
+    NextStepTime = Now + (bInVent ? 0.16 : 0.25);
     StepDistance = 0;
 }
 
@@ -463,15 +541,20 @@ void UCrabLifeAudioSubsystem::PlayOneShot(FName Name, FVector Location)
 
 UFMODAudioComponent* UCrabLifeAudioSubsystem::BeginAttached(FName Name, AActor& Actor)
 {
-    UFMODEvent* Event = FindEvent(Name);
     USceneComponent* Root = Actor.GetRootComponent();
-    if (!Event || !Root) return nullptr;
+    return Root ? BeginAttached(Name, *Root) : nullptr;
+}
+
+UFMODAudioComponent* UCrabLifeAudioSubsystem::BeginAttached(FName Name, USceneComponent& Parent)
+{
+    UFMODEvent* Event = FindEvent(Name);
+    if (!Event) return nullptr;
     UFMODAudioComponent* Component = UFMODBlueprintStatics::PlayEventAttached(
-        Event, Root, NAME_None, FVector::ZeroVector, EAttachLocation::KeepRelativeOffset, true, false, false);
+        Event, &Parent, NAME_None, FVector::ZeroVector, EAttachLocation::KeepRelativeOffset, true, false, false);
     if (Component)
     {
         Component->Activate(true);
-        UE_LOG(LogCrabLifeAudio, Verbose, TEXT("Attached cue %s to %s"), *Name.ToString(), *Actor.GetName());
+        UE_LOG(LogCrabLifeAudio, Verbose, TEXT("Attached cue %s to %s"), *Name.ToString(), *Parent.GetPathName());
     }
     return Component;
 }

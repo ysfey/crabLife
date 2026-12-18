@@ -51,6 +51,14 @@ private:
         TWeakObjectPtr<ACharacter> Actor;
         TWeakObjectPtr<UFMODAudioComponent> Voice;
         double NextVoice = 0;
+        bool bHasBeenPossessed = false;
+    };
+
+    struct FProximitySound
+    {
+        TArray<TWeakObjectPtr<UStaticMeshComponent>> Sources;
+        TWeakObjectPtr<UStaticMeshComponent> ActiveSource;
+        TWeakObjectPtr<UFMODAudioComponent> Playback;
     };
 
     void RegisterActor(AActor* Actor);
@@ -60,17 +68,22 @@ private:
     void UpdateScientists(APawn* Pawn, double Now);
     void UpdateFootsteps(ACharacter& Character, bool bScientist, bool bInVent, double Now);
     void UpdateAmbience(AController* Controller, APawn* Pawn, bool bScientist, bool bInVent, double Now);
+    void UpdateProximitySound(FProximitySound& Sound, FName EventName, FVector Location, double Radius = 450.0);
     void OnInteracted(APlayerController& Controller, APawn& Pawn);
     bool IsInsideVent(const ACharacter& Character) const;
     int32 CountNearbyDrums(FVector Point) const;
     UFMODEvent* FindEvent(FName Name);
     void PlayOneShot(FName Name, FVector Location);
     UFMODAudioComponent* BeginAttached(FName Name, AActor& Actor);
+    UFMODAudioComponent* BeginAttached(FName Name, USceneComponent& Parent);
     void SetLoop(TWeakObjectPtr<UFMODAudioComponent>& Handle, FName Name, AActor* Owner);
     static void EndSound(TWeakObjectPtr<UFMODAudioComponent>& Handle, bool bImmediate = false);
 
     UFUNCTION()
     void OnCrabHit(AActor* SelfActor, AActor* OtherActor, FVector NormalImpulse, const FHitResult& Hit);
+
+    UFUNCTION()
+    void OnScientistControllerChanged(APawn* Pawn, AController* OldController, AController* NewController);
 
     UPROPERTY(Transient)
     TMap<FName, TObjectPtr<UFMODEvent>> Events;
@@ -82,9 +95,13 @@ private:
     TArray<TWeakObjectPtr<AActor>> Panels;
     TArray<TWeakObjectPtr<UStaticMeshComponent>> Vents;
     TArray<TWeakObjectPtr<UStaticMeshComponent>> Drums;
+    FProximitySound Lamps;
+    FProximitySound Computers;
+    FProximitySound Doners;
     FDelegateHandle ActorSpawnedHandle;
     TWeakObjectPtr<APawn> PreviousPawn;
     TWeakObjectPtr<UFMODAudioComponent> VentLoop;
+    TWeakObjectPtr<UFMODAudioComponent> CrabStepsLoop;
     TWeakObjectPtr<UFMODAudioComponent> PossessionLoop;
     TWeakObjectPtr<UFMODAudioComponent> BackgroundLoop;
     FVector PreviousStepLocation = FVector::ZeroVector;
