@@ -25,12 +25,10 @@ public:
 		}
 
 		UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FNameSpellCheckModule::RegisterMenus));
-		InitCompleteHandle = FCoreDelegates::OnFEngineLoopInitComplete.AddRaw(this, &FNameSpellCheckModule::AskOnStartup);
 	}
 
 	virtual void ShutdownModule() override
 	{
-		FCoreDelegates::OnFEngineLoopInitComplete.Remove(InitCompleteHandle);
 		if (UObjectInitialized())
 		{
 			UToolMenus::UnRegisterStartupCallback(this);
@@ -43,7 +41,6 @@ public:
 	}
 
 private:
-	FDelegateHandle InitCompleteHandle;
 	TWeakPtr<SWindow> ResultWindow;
 	TWeakPtr<SNameSpellCheckPanel> ResultPanel;
 
@@ -58,17 +55,6 @@ private:
 			LOCTEXT("MenuTip", "Asset ve Blueprint isimlerindeki yazim hatalarini bul ve duzelt"),
 			FSlateIcon(),
 			FUIAction(FExecuteAction::CreateRaw(this, &FNameSpellCheckModule::OpenWindow)));
-	}
-
-	void AskOnStartup()
-	{
-		const EAppReturnType::Type Answer = FMessageDialog::Open(EAppMsgType::YesNo,
-			LOCTEXT("AskScan", "Asset ve Blueprint isimlerinde yazim kontrolu yapilsin mi?\n\n(Istedigin zaman Tools > Yazim Kontrolu ile de acabilirsin.)"),
-			LOCTEXT("AskScanTitle", "Yazim Kontrolu"));
-		if (Answer == EAppReturnType::Yes)
-		{
-			OpenWindow();
-		}
 	}
 
 	void OpenWindow()

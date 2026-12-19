@@ -86,3 +86,6 @@ DerivedDataCache/*
 
 # Plugin package output
 /Dist/
+
+# Debug symbols are huge and machine-specific
+*.pdb
