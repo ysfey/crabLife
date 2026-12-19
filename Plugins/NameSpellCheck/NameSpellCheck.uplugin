@@ -1,0 +1,22 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Name Spell Check",
+	"Description": "Finds typos in asset names and Blueprint member names (variables, functions, events, components) and renames them safely.",
+	"Category": "Editor",
+	"CreatedBy": "CrabGame",
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "NameSpellCheck",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit",
+			"PlatformAllowList": [
+				"Win64"
+			]
+		}
+	]
+}

@@ -77,3 +77,6 @@ DerivedDataCache/*
 !Plugins/GitAutoSync/Binaries/Win64/
 !Plugins/GitAutoSync/Binaries/Win64/*.dll
 !Plugins/GitAutoSync/Binaries/Win64/*.modules
+!Plugins/NameSpellCheck/Binaries/Win64/
+!Plugins/NameSpellCheck/Binaries/Win64/*.dll
+!Plugins/NameSpellCheck/Binaries/Win64/*.modules
