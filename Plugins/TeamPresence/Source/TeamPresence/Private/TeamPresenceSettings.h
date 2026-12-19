@@ -29,6 +29,12 @@ public:
 			ToolTip = "Firebase > Project settings > General > Web API Key. Doluysa anonim giris yapilir. Bos birakilirsa veritabani kurallari herkese acik olmak zorunda."))
 	FString WebApiKey;
 
+	// Lets several projects share one Firebase database without seeing each other.
+	UPROPERTY(config, EditAnywhere, Category = "Firebase",
+		meta = (DisplayName = "Project Id",
+			ToolTip = "Bu projeyi veritabaninda ayiran ad. Bos birakilirsa .uproject adi kullanilir. Ayni ekip icin herkeste ayni olmali."))
+	FString ProjectId;
+
 	// How often this editor says "I'm still here".
 	UPROPERTY(config, EditAnywhere, Category = "Timing", meta = (ClampMin = "15", ClampMax = "600", Units = "s"))
 	int32 HeartbeatSeconds = 60;

@@ -83,3 +83,6 @@ DerivedDataCache/*
 !Plugins/NameSpellCheck/Binaries/Win64/
 !Plugins/NameSpellCheck/Binaries/Win64/*.dll
 !Plugins/NameSpellCheck/Binaries/Win64/*.modules
+
+# Plugin package output
+/Dist/
