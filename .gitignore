@@ -80,3 +80,6 @@ DerivedDataCache/*
 !Plugins/TeamPresence/Binaries/Win64/
 !Plugins/TeamPresence/Binaries/Win64/*.dll
 !Plugins/TeamPresence/Binaries/Win64/*.modules
+
+# Plugin package output
+/Dist/

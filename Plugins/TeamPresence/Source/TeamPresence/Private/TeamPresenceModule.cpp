@@ -1,9 +1,9 @@
 // Team Presence
 // Shows who has this project open in Unreal right now, through a Firebase Realtime Database.
-// - Every HeartbeatSeconds: PUT /presence/<key>.json  {name, machine, startedAt, lastSeen, level, assets}
-// - Every RefreshSeconds:   GET /presence.json; entries older than OfflineAfterSeconds are hidden,
+// - Every HeartbeatSeconds: PUT /presence/<project>/<key>.json  {name, machine, startedAt, lastSeen, level, assets}
+// - Every RefreshSeconds:   GET /presence/<project>.json; entries older than OfflineAfterSeconds are hidden,
 //                           entries older than a day are deleted (left behind by crashes).
-// - Editor closes:          DELETE /presence/<key>.json
+// - Editor closes:          DELETE /presence/<project>/<key>.json
 // - Heartbeat also lists "modified" packages: unsaved, or saved this session (likely not pushed yet).
 // - A notification when someone modified a file you have open/modified, or has open a file you modified
 //   (once per person, file and kind). Both merely having it open is not warned about.
@@ -415,6 +415,13 @@ private:
 		return Request;
 	}
 
+	// Every project gets its own branch, so one Firebase database can serve many projects.
+	static FString PresencePath()
+	{
+		const FString Id = Project()->ProjectId.TrimStartAndEnd();
+		return TEXT("/presence/") + TeamPresence::SanitizeKey(Id.IsEmpty() ? FString(FApp::GetProjectName()) : Id);
+	}
+
 	FString DbUrl(const FString& Path) const
 	{
 		FString Base = Project()->DatabaseUrl.TrimStartAndEnd();
@@ -646,7 +653,7 @@ private:
 		Body->SetArrayField(TEXT("modified"), Modified);
 
 		bHeartbeatInFlight = true;
-		Send(MakeRequest(TEXT("PUT"), DbUrl(TEXT("/presence/") + Key), TeamPresence::ToJson(Body)),
+		Send(MakeRequest(TEXT("PUT"), DbUrl(PresencePath() + TEXT("/") + Key), TeamPresence::ToJson(Body)),
 			[this, Key](int32 Code, const FString& Response)
 			{
 				bHeartbeatInFlight = false;
@@ -674,7 +681,7 @@ private:
 		NextFetch = FPlatformTime::Seconds() + Project()->RefreshSeconds;
 		bFetchInFlight = true;
 
-		Send(MakeRequest(TEXT("GET"), DbUrl(TEXT("/presence")), FString()),
+		Send(MakeRequest(TEXT("GET"), DbUrl(PresencePath()), FString()),
 			[this](int32 Code, const FString& Response)
 			{
 				bFetchInFlight = false;
@@ -788,7 +795,7 @@ private:
 	{
 		if (!Key.IsEmpty())
 		{
-			Send(MakeRequest(TEXT("DELETE"), DbUrl(TEXT("/presence/") + Key), FString()), [](int32, const FString&) {});
+			Send(MakeRequest(TEXT("DELETE"), DbUrl(PresencePath() + TEXT("/") + Key), FString()), [](int32, const FString&) {});
 		}
 	}
 
@@ -801,7 +808,7 @@ private:
 		}
 		bOnline = false;
 
-		FHttpRequestRef Request = MakeRequest(TEXT("DELETE"), DbUrl(TEXT("/presence/") + LastSentKey), FString());
+		FHttpRequestRef Request = MakeRequest(TEXT("DELETE"), DbUrl(PresencePath() + TEXT("/") + LastSentKey), FString());
 		Request->ProcessRequest();
 
 		const double Deadline = FPlatformTime::Seconds() + 2.0;
