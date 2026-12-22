@@ -52,6 +52,11 @@ namespace
         return HasClass(Actor, TEXT("BP_Enemy_Guard_C"));
     }
 
+    bool IsBrokenDoorLeaf(const UStaticMeshComponent& Leaf)
+    {
+        return !Leaf.IsVisible() && Leaf.GetCollisionEnabled() == ECollisionEnabled::NoCollision;
+    }
+
     bool HasActiveLaser(const APawn& Guard)
     {
         TInlineComponentArray<UInstancedStaticMeshComponent*> Beams(&Guard);
@@ -67,7 +72,7 @@ namespace
     {
         const double Nearness = FMath::Clamp((Radius - Distance) / (Radius - FullVolumeDistance), 0.0, 1.0);
         const double Curve = Nearness * Nearness * (3.0 - 2.0 * Nearness);
-        return static_cast<float>(Curve * Curve);
+        return static_cast<float>(FMath::Pow(Curve, 2.7));
     }
 
     float FadeVolume(float Current, float Target, float DeltaSeconds, float Seconds = 0.16f)
@@ -219,6 +224,24 @@ void UCrabLifeAudioSubsystem::ScanActor(AActor& Actor)
     }
 
     TInlineComponentArray<UStaticMeshComponent*> Meshes(&Actor);
+    if (HasClass(&Actor, TEXT("BP_Blast_Door_C")) || HasClass(&Actor, TEXT("BP_MegaBlastDoor_C")) ||
+        Actor.ActorHasTag(TEXT("softW")) || Actor.ActorHasTag(TEXT("hardW")))
+    {
+        if (UStaticMeshComponent** Leaf = Meshes.FindByPredicate([](const UStaticMeshComponent* Component)
+        {
+            const UStaticMesh* Mesh = Component->GetStaticMesh();
+            return Mesh && (Mesh->GetFName() == TEXT("SM_HL1_BlastDoor_Kapi") ||
+                Mesh->GetFName() == TEXT("SM_HL1_MegaBlast_Kapi"));
+        }))
+        {
+            FBreakableDoor& Door = BreakableDoors.AddDefaulted_GetRef();
+            Door.Actor = &Actor;
+            Door.Leaf = *Leaf;
+            Door.Location = (*Leaf)->Bounds.Origin;
+            Door.bBroken = IsBrokenDoorLeaf(**Leaf);
+            Actor.OnDestroyed.AddUniqueDynamic(this, &UCrabLifeAudioSubsystem::OnBreakableDoorDestroyed);
+        }
+    }
     for (UStaticMeshComponent* Component : Meshes)
     {
         const UStaticMesh* Mesh = Component->GetStaticMesh();
@@ -271,8 +294,40 @@ void UCrabLifeAudioSubsystem::Tick(float DeltaSeconds)
     FRotator View;
     if (Controller) Controller->GetPlayerViewPoint(Listener, View);
     UpdateMovementSounds(Listener, DeltaSeconds);
+    UpdateBreakableDoors();
     if (Controller) UpdatePlayer(*Controller, Pawn, Listener, Now, DeltaSeconds);
     UpdateScientists(Pawn, Listener, Now, DeltaSeconds);
+}
+
+void UCrabLifeAudioSubsystem::UpdateBreakableDoors()
+{
+    BreakableDoors.RemoveAllSwap([](const FBreakableDoor& Door) { return !Door.Actor.IsValid(); }, EAllowShrinking::No);
+    for (FBreakableDoor& Door : BreakableDoors)
+    {
+        const UStaticMeshComponent* Leaf = Door.Leaf.Get();
+        if (!Leaf) continue;
+        const bool bWasBroken = Door.bBroken;
+        Door.bBroken = IsBrokenDoorLeaf(*Leaf);
+        if (Door.bBroken && !bWasBroken)
+        {
+            PlayOneShot(TEXT("Door_Boom"), Leaf->Bounds.Origin);
+        }
+    }
+}
+
+void UCrabLifeAudioSubsystem::OnBreakableDoorDestroyed(AActor* Door)
+{
+    if (!Door || !GetWorld() || GetWorld()->bIsTearingDown) return;
+    const TWeakObjectPtr<AActor> Key(Door);
+    FBreakableDoor* State = BreakableDoors.FindByPredicate([&Key](const FBreakableDoor& Entry)
+    {
+        return Entry.Actor.HasSameIndexAndSerialNumber(Key);
+    });
+    if (State && !State->bBroken)
+    {
+        State->bBroken = true;
+        PlayOneShot(TEXT("Door_Boom"), State->Location);
+    }
 }
 
 void UCrabLifeAudioSubsystem::UpdateMovementSounds(FVector Listener, float DeltaSeconds)
@@ -371,7 +426,7 @@ void UCrabLifeAudioSubsystem::UpdatePlayer(APlayerController& Controller, APawn*
     const bool bInVent = Character && IsCrab(Character) && IsInsideVent(*Character);
     if (bInVent) VentAudibleUntil = Now + 0.50;
     const bool bVentAudible = IsCrab(Pawn) && Now < VentAudibleUntil;
-    const bool bLaserActive = bGuard && Controller.IsInputKeyDown(EKeys::LeftMouseButton) && HasActiveLaser(*Pawn);
+    const bool bLaserActive = bGuard && HasActiveLaser(*Pawn);
     UpdateFadingLoop(LaserLoop, TEXT("Laser_Gun_JEW"), Pawn, bLaserActive, LaserVolume, DeltaSeconds, 0.035f, 0.025f);
     UpdateAmbience(&Controller, Pawn, Listener, bScientist, bVentAudible, DeltaSeconds);
     if (Character) UpdateFootsteps(*Character, bScientist, bGuard, bVentAudible, Now);
@@ -631,7 +686,8 @@ void UCrabLifeAudioSubsystem::PlayOneShot(FName Name, FVector Location, float Vo
 {
     UFMODEvent* Event = FindEvent(Name);
     if (!Event) return;
-    if (const APlayerController* Controller = GetWorld()->GetFirstPlayerController())
+    const bool bPlayerFootstep = StepVariant != INDEX_NONE || Name == TEXT("Vent_walking");
+    if (const APlayerController* Controller = GetWorld()->GetFirstPlayerController(); Controller && !bPlayerFootstep)
     {
         FVector Listener;
         FRotator Rotation;

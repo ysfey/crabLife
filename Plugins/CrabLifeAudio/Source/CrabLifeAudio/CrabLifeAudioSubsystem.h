@@ -47,6 +47,14 @@ private:
         bool bPressed = false;
     };
 
+    struct FBreakableDoor
+    {
+        TWeakObjectPtr<AActor> Actor;
+        TWeakObjectPtr<UStaticMeshComponent> Leaf;
+        FVector Location = FVector::ZeroVector;
+        bool bBroken = false;
+    };
+
     struct FScientist
     {
         TWeakObjectPtr<ACharacter> Actor;
@@ -67,6 +75,7 @@ private:
     void ScanActor(AActor& Actor);
     void UpdatePlayer(APlayerController& Controller, APawn* Pawn, FVector Listener, double Now, float DeltaSeconds);
     void UpdateMovementSounds(FVector Listener, float DeltaSeconds);
+    void UpdateBreakableDoors();
     void UpdateScientists(APawn* Pawn, FVector Listener, double Now, float DeltaSeconds);
     void UpdateFootsteps(ACharacter& Character, bool bScientist, bool bGuard, bool bInVent, double Now);
     void UpdateAmbience(AController* Controller, APawn* Pawn, FVector Listener, bool bScientist, bool bInVent, float DeltaSeconds);
@@ -93,12 +102,16 @@ private:
     UFUNCTION()
     void OnDonerCollected(AActor* Pickup);
 
+    UFUNCTION()
+    void OnBreakableDoorDestroyed(AActor* Door);
+
     UPROPERTY(Transient)
     TMap<FName, TObjectPtr<UFMODEvent>> Events;
 
     TArray<TWeakObjectPtr<AActor>> PendingActors;
     TArray<FMovementSound> MovementSounds;
     TArray<FPlate> Plates;
+    TArray<FBreakableDoor> BreakableDoors;
     TArray<FScientist> Scientists;
     TArray<TWeakObjectPtr<AActor>> Panels;
     TArray<TWeakObjectPtr<UStaticMeshComponent>> Vents;
