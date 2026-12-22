@@ -2,6 +2,7 @@
 
 #include "Components/BoxComponent.h"
 #include "Components/CapsuleComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/TimelineComponent.h"
@@ -46,6 +47,52 @@ namespace
         return HasClass(Actor, TEXT("BP_Headcrab_C")) || HasClass(Actor, TEXT("BP_Headcrab_Fatih_C"));
     }
 
+    bool IsGuard(const AActor* Actor)
+    {
+        return HasClass(Actor, TEXT("BP_Enemy_Guard_C"));
+    }
+
+    bool HasActiveLaser(const APawn& Guard)
+    {
+        TInlineComponentArray<UInstancedStaticMeshComponent*> Beams(&Guard);
+        return Beams.ContainsByPredicate([](const UInstancedStaticMeshComponent* Beam)
+        {
+            const FName Name = Beam->GetFName();
+            return (Name == TEXT("RayMesh") || Name == TEXT("defaultRayMesh") || Name == TEXT("affectedRayMesh")) &&
+                Beam->GetInstanceCount() > 0;
+        });
+    }
+
+    float NearGain(double Distance, double Radius, double FullVolumeDistance = 65.0)
+    {
+        const double Nearness = FMath::Clamp((Radius - Distance) / (Radius - FullVolumeDistance), 0.0, 1.0);
+        const double Curve = Nearness * Nearness * (3.0 - 2.0 * Nearness);
+        return static_cast<float>(Curve * Curve);
+    }
+
+    float FadeVolume(float Current, float Target, float DeltaSeconds, float Seconds = 0.16f)
+    {
+        return FMath::Lerp(Current, Target, 1.0f - FMath::Exp(-DeltaSeconds / Seconds));
+    }
+
+    void SetFadingGain(UFMODAudioComponent& Component, float Volume)
+    {
+        const float Decibels = 20.0f * FMath::LogX(10.0f, FMath::Max(Volume, 0.0001f));
+        Component.SetParameter(TEXT("ProximityGainDb"), Decibels);
+    }
+
+    int32 DrawFootstep(TArray<int32>& Order, int32& Last)
+    {
+        if (Order.IsEmpty())
+        {
+            for (int32 Index = 0; Index < 8; ++Index) Order.Add(Index);
+            for (int32 End = Order.Num() - 1; End > 0; --End) Order.Swap(End, FMath::RandRange(0, End));
+            if (Order.Last() == Last) Order.Swap(0, Order.Num() - 1);
+        }
+        Last = Order.Pop(EAllowShrinking::No);
+        return Last;
+    }
+
     TOptional<bool> ReadFlag(const AActor& Actor, FName Name)
     {
         const FBoolProperty* Property = FindFProperty<FBoolProperty>(Actor.GetClass(), Name);
@@ -76,7 +123,7 @@ void UCrabLifeAudioSubsystem::OnWorldBeginPlay(UWorld& World)
     ActorSpawnedHandle = World.AddOnActorSpawnedHandler(FOnActorSpawned::FDelegate::CreateUObject(
         this, &UCrabLifeAudioSubsystem::RegisterActor));
     UE_LOG(LogCrabLifeAudio, Log, TEXT("Watching %d door/platform timelines, %d plates, %d scientists, %d vents, %d drums, %d lamps, %d computers and %d doners"),
-        MovementSounds.Num(), Plates.Num(), Scientists.Num(), Vents.Num(), Drums.Num(), Lamps.Sources.Num(), Computers.Sources.Num(), Doners.Sources.Num());
+        MovementSounds.Num(), Plates.Num(), Scientists.Num(), Vents.Num(), Drums.Num(), Lamps.Num(), Computers.Num(), Doners.Num());
 }
 
 void UCrabLifeAudioSubsystem::Deinitialize()
@@ -90,12 +137,13 @@ void UCrabLifeAudioSubsystem::Deinitialize()
         Pawn->OnActorHit.RemoveDynamic(this, &UCrabLifeAudioSubsystem::OnCrabHit);
     }
     EndSound(VentLoop, true);
-    EndSound(CrabStepsLoop, true);
+    EndSound(LaserLoop, true);
     EndSound(PossessionLoop, true);
     EndSound(BackgroundLoop, true);
-    EndSound(Lamps.Playback, true);
-    EndSound(Computers.Playback, true);
-    EndSound(Doners.Playback, true);
+    for (TArray<FAmbientSource>* Sources : {&Lamps, &Computers, &Doners, &Drums})
+    {
+        for (FAmbientSource& Source : *Sources) EndSound(Source.Playback, true);
+    }
     for (FScientist& Scientist : Scientists)
     {
         if (ACharacter* Actor = Scientist.Actor.Get())
@@ -165,6 +213,11 @@ void UCrabLifeAudioSubsystem::ScanActor(AActor& Actor)
         return;
     }
 
+    if (HasClass(&Actor, TEXT("BP_DonerPickup_C")))
+    {
+        Actor.OnDestroyed.AddUniqueDynamic(this, &UCrabLifeAudioSubsystem::OnDonerCollected);
+    }
+
     TInlineComponentArray<UStaticMeshComponent*> Meshes(&Actor);
     for (UStaticMeshComponent* Component : Meshes)
     {
@@ -172,23 +225,24 @@ void UCrabLifeAudioSubsystem::ScanActor(AActor& Actor)
         if (!Mesh) continue;
         if (Mesh->GetFName() == TEXT("SM_RetroLab_ChemicalDrum"))
         {
-            Drums.Add(Component);
+            Drums.AddDefaulted_GetRef().Mesh = Component;
         }
         else if (Mesh->GetFName() == TEXT("SM_RetroLab_FluorescentGrateLight") ||
                  Mesh->GetFName() == TEXT("SM_RetroLab_FluorescentGrateLight6"))
         {
-            Lamps.Sources.Add(Component);
+            Lamps.AddDefaulted_GetRef().Mesh = Component;
         }
         else if (Mesh->GetFName() == TEXT("SM_RetroLab_MainframeMonitorWall") ||
                  Mesh->GetFName() == TEXT("SM_RetroLab_LargeControlConsole"))
         {
-            Computers.Sources.Add(Component);
+            Computers.AddDefaulted_GetRef().Mesh = Component;
         }
         else if (Mesh->GetFName() == TEXT("SM_Doner"))
         {
-            Doners.Sources.Add(Component);
+            Doners.AddDefaulted_GetRef().Mesh = Component;
         }
         else if (Mesh->GetName().StartsWith(TEXT("SM_HL1_Duct_Duz")) ||
+                 Mesh->GetFName() == TEXT("SM_HL1_Duct_Kenar") ||
                  Mesh->GetFName() == TEXT("SM_Vent"))
         {
             Vents.Add(Component);
@@ -213,17 +267,15 @@ void UCrabLifeAudioSubsystem::Tick(float DeltaSeconds)
     APlayerController* Controller = World->GetFirstPlayerController();
     APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
     const double Now = World->GetTimeSeconds();
-    UpdateMovementSounds();
-
-    if (Controller) UpdatePlayer(*Controller, Pawn, Now);
-    if (Now >= NextVoiceCheck)
-    {
-        NextVoiceCheck = Now + 0.15;
-        UpdateScientists(Pawn, Now);
-    }
+    FVector Listener = Pawn ? Pawn->GetActorLocation() : FVector::ZeroVector;
+    FRotator View;
+    if (Controller) Controller->GetPlayerViewPoint(Listener, View);
+    UpdateMovementSounds(Listener, DeltaSeconds);
+    if (Controller) UpdatePlayer(*Controller, Pawn, Listener, Now, DeltaSeconds);
+    UpdateScientists(Pawn, Listener, Now, DeltaSeconds);
 }
 
-void UCrabLifeAudioSubsystem::UpdateMovementSounds()
+void UCrabLifeAudioSubsystem::UpdateMovementSounds(FVector Listener, float DeltaSeconds)
 {
     for (FMovementSound& Movement : MovementSounds)
     {
@@ -242,7 +294,8 @@ void UCrabLifeAudioSubsystem::UpdateMovementSounds()
                 if (Movement.bPlatform)
                 {
                     EndSound(Movement.Playback);
-                    Movement.Playback = BeginAttached(TEXT("Platform"), *Owner);
+                    Movement.Volume = 0;
+                    Movement.Playback = BeginAttached(TEXT("Platform"), *Owner, Movement.Volume);
                 }
                 else
                 {
@@ -253,6 +306,11 @@ void UCrabLifeAudioSubsystem::UpdateMovementSounds()
         else if (!bPlaying && Movement.bPlaying && Movement.bPlatform)
         {
             EndSound(Movement.Playback);
+        }
+        if (UFMODAudioComponent* Playback = Movement.Playback.Get())
+        {
+            Movement.Volume = FadeVolume(Movement.Volume, NearGain(FVector::Distance(Listener, Timeline->GetOwner()->GetActorLocation()), 900.0), DeltaSeconds);
+            SetFadingGain(*Playback, Movement.Volume);
         }
         Movement.bPlaying = bPlaying;
         Movement.bReversing = bReversing;
@@ -285,10 +343,11 @@ void UCrabLifeAudioSubsystem::UpdateMovementSounds()
     }
 }
 
-void UCrabLifeAudioSubsystem::UpdatePlayer(APlayerController& Controller, APawn* Pawn, double Now)
+void UCrabLifeAudioSubsystem::UpdatePlayer(APlayerController& Controller, APawn* Pawn, FVector Listener, double Now, float DeltaSeconds)
 {
     APawn* Previous = PreviousPawn.Get();
     const bool bScientist = IsScientist(Pawn);
+    const bool bGuard = IsGuard(Pawn);
     if (Pawn != Previous)
     {
         if (Previous) Previous->OnActorHit.RemoveDynamic(this, &UCrabLifeAudioSubsystem::OnCrabHit);
@@ -296,10 +355,13 @@ void UCrabLifeAudioSubsystem::UpdatePlayer(APlayerController& Controller, APawn*
         if (bScientist && IsCrab(Previous)) PlayOneShot(TEXT("Headcrab_Possesing_Sound"), Pawn->GetActorLocation());
         EndSound(PossessionLoop);
         EndSound(VentLoop);
-        EndSound(CrabStepsLoop);
+        EndSound(LaserLoop, true);
+        VentAudibleUntil = 0;
+        VentVolume = 0;
+        LaserVolume = 0;
         PreviousPawn = Pawn;
         bWasGrounded = false;
-        NextStep = 0;
+        NextStepTime = 0;
         StepDistance = 0;
         PreviousStepLocation = Pawn ? Pawn->GetActorLocation() : FVector::ZeroVector;
     }
@@ -307,8 +369,12 @@ void UCrabLifeAudioSubsystem::UpdatePlayer(APlayerController& Controller, APawn*
     bCrabWasPouncing = IsCrab(Pawn) && ReadFlag(*Pawn, TEXT("IsPouching")).Get(false);
     ACharacter* Character = Cast<ACharacter>(Pawn);
     const bool bInVent = Character && IsCrab(Character) && IsInsideVent(*Character);
-    UpdateAmbience(&Controller, Pawn, bScientist, bInVent, Now);
-    if (Character) UpdateFootsteps(*Character, bScientist, bInVent, Now);
+    if (bInVent) VentAudibleUntil = Now + 0.50;
+    const bool bVentAudible = IsCrab(Pawn) && Now < VentAudibleUntil;
+    const bool bLaserActive = bGuard && Controller.IsInputKeyDown(EKeys::LeftMouseButton) && HasActiveLaser(*Pawn);
+    UpdateFadingLoop(LaserLoop, TEXT("Laser_Gun_JEW"), Pawn, bLaserActive, LaserVolume, DeltaSeconds, 0.035f, 0.025f);
+    UpdateAmbience(&Controller, Pawn, Listener, bScientist, bVentAudible, DeltaSeconds);
+    if (Character) UpdateFootsteps(*Character, bScientist, bGuard, bVentAudible, Now);
     if (Pawn && Controller.WasInputKeyJustPressed(EKeys::E)) OnInteracted(Controller, *Pawn);
 }
 
@@ -349,94 +415,106 @@ bool UCrabLifeAudioSubsystem::IsInsideVent(const ACharacter& Character) const
     for (const auto& Weak : Vents)
     {
         const UStaticMeshComponent* Vent = Weak.Get();
-        if (!Vent || !Vent->Bounds.GetBox().ExpandBy(5.0).IsInsideOrOn(Point)) continue;
+        if (!Vent || !Vent->Bounds.GetBox().ExpandBy(9.0).IsInsideOrOn(Point)) continue;
         FVector Min;
         FVector Max;
         Vent->GetLocalBounds(Min, Max);
-        const FVector InVent = Vent->GetComponentTransform().InverseTransformPosition(Point);
-        if (FBox(Min, Max).IsInsideOrOn(InVent)) return true;
+        const FTransform& Transform = Vent->GetComponentTransform();
+        const FVector InVent = Transform.InverseTransformPosition(Point);
+        const FVector Margin = FVector(7.0) / Transform.GetScale3D().GetAbs().ComponentMax(FVector(0.01));
+        if (!FBox(Min - Margin, Max + Margin).IsInsideOrOn(InVent)) continue;
+        if (Vent->GetStaticMesh()->GetFName() == TEXT("SM_HL1_Duct_Kenar"))
+        {
+            // This elbow occupies an annular quarter around its local bend center.
+            const double BendRadius = FVector2D(InVent.X, InVent.Y + 65.0).Size();
+            if (BendRadius < 27.0 || BendRadius > 103.0) continue;
+        }
+        return true;
     }
     return false;
 }
 
-int32 UCrabLifeAudioSubsystem::CountNearbyDrums(FVector Point) const
-{
-    int32 Count = 0;
-    for (const auto& Weak : Drums)
-    {
-        const UStaticMeshComponent* Drum = Weak.Get();
-        if (Drum && FVector::DistSquared(Point, Drum->GetComponentLocation()) < FMath::Square(450.0) &&
-            ++Count == 3)
-        {
-            break;
-        }
-    }
-    return Count;
-}
-
-void UCrabLifeAudioSubsystem::UpdateAmbience(AController* Controller, APawn* Pawn, bool bScientist, bool bInVent, double Now)
+void UCrabLifeAudioSubsystem::UpdateAmbience(AController* Controller, APawn* Pawn, FVector Listener,
+    bool bScientist, bool bInVent, float DeltaSeconds)
 {
     if (!bPlacedBackground) SetLoop(BackgroundLoop, TEXT("General_Background_Sound"), Controller);
-    SetLoop(VentLoop, TEXT("Vent_Background_Noise"), bInVent ? Pawn : nullptr);
+    UpdateFadingLoop(VentLoop, TEXT("Vent_Background_Noise"), Pawn, bInVent, VentVolume, DeltaSeconds, 0.23f, 0.22f);
     SetLoop(PossessionLoop, TEXT("While_Possesed"), bScientist ? Pawn : nullptr);
-    if (!Pawn)
-    {
-        EndSound(Lamps.Playback);
-        Lamps.ActiveSource.Reset();
-        EndSound(Computers.Playback);
-        Computers.ActiveSource.Reset();
-        EndSound(Doners.Playback);
-        Doners.ActiveSource.Reset();
-        return;
-    }
-    if (Now < NextAmbienceCheck) return;
 
-    NextAmbienceCheck = Now + 0.12;
-    const FVector Location = Pawn->GetActorLocation();
-    UpdateProximitySound(Lamps, TEXT("Lamp"), Location);
-    UpdateProximitySound(Computers, TEXT("Computer_Hum"), Location);
-    UpdateProximitySound(Doners, TEXT("Kutsal_Doner"), Location, 500.0);
-
-    const int32 Nearby = CountNearbyDrums(Location);
-    if (Nearby == 0 || Now < NextDrumTime) return;
-
-    if (UFMODEvent* Event = FindEvent(TEXT("Barrel_Near_Sound")))
-    {
-        FFMODEventInstance Instance = UFMODBlueprintStatics::PlayEventAtLocation(Pawn, Event, Pawn->GetActorTransform(), false);
-        if (UFMODBlueprintStatics::EventInstanceIsValid(Instance))
-        {
-            UFMODBlueprintStatics::EventInstanceSetParameter(Instance, TEXT("NearbyDrums"), Nearby);
-            UFMODBlueprintStatics::EventInstancePlay(Instance);
-            UFMODBlueprintStatics::EventInstanceRelease(Instance);
-            UE_LOG(LogCrabLifeAudio, Verbose, TEXT("Barrel_Near_Sound with %d nearby drums"), Nearby);
-        }
-    }
-    NextDrumTime = Now + FMath::FRandRange(0.46f, 0.81f);
+    const FVector* Origin = Pawn ? &Listener : nullptr;
+    UpdateProximitySound(Lamps, TEXT("Lamp"), Origin, 450.0, DeltaSeconds);
+    UpdateProximitySound(Computers, TEXT("Computer_Hum"), Origin, 450.0, DeltaSeconds);
+    UpdateProximitySound(Doners, TEXT("Kutsal_Doner"), Origin, 500.0, DeltaSeconds);
+    UpdateProximitySound(Drums, TEXT("Barrel_Near_Sound"), Origin, 450.0, DeltaSeconds, true);
 }
 
-void UCrabLifeAudioSubsystem::UpdateProximitySound(FProximitySound& Sound, FName EventName, FVector Location, double Radius)
+void UCrabLifeAudioSubsystem::UpdateProximitySound(TArray<FAmbientSource>& Sources, FName EventName,
+    const FVector* Listener, double Radius, float DeltaSeconds, bool bDrums)
 {
-    UStaticMeshComponent* Nearest = nullptr;
-    double NearestDistanceSquared = FMath::Square(Radius);
-    for (const auto& Weak : Sound.Sources)
+    Sources.RemoveAllSwap([](FAmbientSource& Source)
     {
-        UStaticMeshComponent* Component = Weak.Get();
-        if (!Component) continue;
-        const double DistanceSquared = FVector::DistSquared(Location, Component->Bounds.Origin);
-        if (DistanceSquared < NearestDistanceSquared)
+        if (Source.Mesh.IsValid()) return false;
+        EndSound(Source.Playback);
+        return true;
+    }, EAllowShrinking::No);
+
+    for (FAmbientSource& Source : Sources)
+    {
+        UStaticMeshComponent& Mesh = *Source.Mesh.Get();
+        const FVector Center = Mesh.Bounds.Origin;
+        const float Target = Listener && Mesh.IsVisible()
+            ? NearGain(FVector::Distance(*Listener, Center), Radius) : 0.0f;
+        if (Target > 0.001f && !Source.Playback.IsValid())
         {
-            NearestDistanceSquared = DistanceSquared;
-            Nearest = Component;
+            Source.Volume = 0;
+            const FVector Relative = Mesh.GetComponentTransform().InverseTransformPosition(Center);
+            Source.Playback = BeginAttached(EventName, Mesh, Source.Volume, Relative, bDrums);
+        }
+        if (UFMODAudioComponent* Playback = Source.Playback.Get())
+        {
+            Source.Volume = FadeVolume(Source.Volume, Target, DeltaSeconds);
+            if (Target <= 0.001f && Source.Volume <= 0.001f)
+            {
+                EndSound(Source.Playback);
+            }
+            else
+            {
+                SetFadingGain(*Playback, Source.Volume);
+            }
         }
     }
-    if (Sound.ActiveSource.Get() != Nearest || !Nearest)
+}
+
+void UCrabLifeAudioSubsystem::UpdateFadingLoop(TWeakObjectPtr<UFMODAudioComponent>& Handle, FName EventName,
+    AActor* Owner, bool bActive, float& Volume, float DeltaSeconds, float AttackSeconds, float ReleaseSeconds)
+{
+    if (bActive && Owner && !Handle.IsValid())
     {
-        EndSound(Sound.Playback);
-        Sound.ActiveSource = Nearest;
+        Volume = 0;
+        Handle = BeginAttached(EventName, *Owner, Volume);
     }
-    if (Nearest && !Sound.Playback.IsValid())
+    if (UFMODAudioComponent* Playback = Handle.Get())
     {
-        Sound.Playback = BeginAttached(EventName, *Nearest);
+        Volume = FadeVolume(Volume, bActive ? 1.0f : 0.0f, DeltaSeconds, bActive ? AttackSeconds : ReleaseSeconds);
+        if (!bActive && Volume <= 0.001f)
+        {
+            EndSound(Handle, true);
+        }
+        else
+        {
+            SetFadingGain(*Playback, Volume);
+        }
+    }
+}
+
+void UCrabLifeAudioSubsystem::OnDonerCollected(AActor* Pickup)
+{
+    const UWorld* World = GetWorld();
+    const APlayerController* Controller = World ? World->GetFirstPlayerController() : nullptr;
+    const APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
+    if (Pickup && Pawn && !World->bIsTearingDown && FVector::DistSquared(Pickup->GetActorLocation(), Pawn->GetActorLocation()) <= FMath::Square(230.0))
+    {
+        PlayOneShot(TEXT("Yippie"), Pickup->GetActorLocation());
     }
 }
 
@@ -452,28 +530,37 @@ void UCrabLifeAudioSubsystem::OnScientistControllerChanged(APawn* Pawn, AControl
     }
 }
 
-void UCrabLifeAudioSubsystem::UpdateScientists(APawn* Pawn, double Now)
+void UCrabLifeAudioSubsystem::UpdateScientists(APawn* Pawn, FVector Listener, double Now, float DeltaSeconds)
 {
     for (FScientist& State : Scientists)
     {
         ACharacter* Scientist = State.Actor.Get();
         if (!Scientist || State.bHasBeenPossessed) continue;
         const bool bCanTalk = Pawn && Scientist != Pawn && !Scientist->IsPlayerControlled() &&
-            !Scientist->IsHidden() && Scientist->GetVelocity().SizeSquared2D() < FMath::Square(24.0) &&
-            FVector::DistSquared(Scientist->GetActorLocation(), Pawn->GetActorLocation()) < FMath::Square(1350.0);
-        if (!bCanTalk)
+            !Scientist->IsHidden() && Scientist->GetVelocity().SizeSquared2D() < FMath::Square(24.0);
+        const float Target = bCanTalk ? NearGain(FVector::Distance(Listener, Scientist->GetActorLocation()), 1350.0, 105.0) : 0.0f;
+        if (Target > 0.001f && !State.Voice.IsValid() && Now >= State.NextVoice)
         {
-            if (State.Voice.IsValid()) State.NextVoice = Now + FMath::FRandRange(1.2f, 2.8f);
-            EndSound(State.Voice, Scientist == Pawn);
+            State.Volume = 0;
+            State.Voice = BeginAttached(TEXT("Scientist_Idle"), *Scientist, State.Volume);
         }
-        else if (!State.Voice.IsValid() && Now >= State.NextVoice)
+        if (UFMODAudioComponent* Voice = State.Voice.Get())
         {
-            State.Voice = BeginAttached(TEXT("Scientist_Idle"), *Scientist);
+            State.Volume = FadeVolume(State.Volume, Target, DeltaSeconds);
+            if (Target <= 0.001f && State.Volume <= 0.001f)
+            {
+                EndSound(State.Voice);
+                State.NextVoice = Now + FMath::FRandRange(1.2f, 2.8f);
+            }
+            else
+            {
+                SetFadingGain(*Voice, State.Volume);
+            }
         }
     }
 }
 
-void UCrabLifeAudioSubsystem::UpdateFootsteps(ACharacter& Character, bool bScientist, bool bInVent, double Now)
+void UCrabLifeAudioSubsystem::UpdateFootsteps(ACharacter& Character, bool bScientist, bool bGuard, bool bInVent, double Now)
 {
     const UCharacterMovementComponent* Move = Character.GetCharacterMovement();
     if (!Move) return;
@@ -481,8 +568,7 @@ void UCrabLifeAudioSubsystem::UpdateFootsteps(ACharacter& Character, bool bScien
     const FVector Velocity = Character.GetVelocity();
     const bool bGrounded = Move->IsMovingOnGround();
     const bool bMoving = Velocity.SizeSquared2D() >= FMath::Square(18.0);
-    const bool bCrabWalking = IsCrab(&Character) && bGrounded && bMoving && !bInVent && !bCrabWasPouncing;
-    SetLoop(CrabStepsLoop, TEXT("Crab_Steps"), bCrabWalking ? &Character : nullptr);
+    const bool bCrab = IsCrab(&Character);
     if (bScientist && bWasGrounded && !bGrounded && Velocity.Z > 40.0)
     {
         PlayOneShot(TEXT("Scientist_Jump"), Location);
@@ -491,19 +577,30 @@ void UCrabLifeAudioSubsystem::UpdateFootsteps(ACharacter& Character, bool bScien
 
     const double Distance = FVector::Dist2D(Location, PreviousStepLocation);
     PreviousStepLocation = Location;
-    if ((!bScientist && !bInVent) || !bGrounded || !bMoving || Distance > 150.0)
+    if ((!bScientist && !bGuard && !bCrab) || !bGrounded || !bMoving || (bCrab && bCrabWasPouncing) || Distance > 150.0)
     {
         StepDistance = 0;
         return;
     }
 
     StepDistance += Distance;
-    if (StepDistance < (bInVent ? 51.0f : 117.5f) || Now < NextStepTime) return;
-
-    static const FName Steps[]{TEXT("Steps1"), TEXT("Steps2"), TEXT("Steps3")};
-    PlayOneShot(bInVent ? FName(TEXT("Vent_walking")) : Steps[NextStep], Location);
-    if (!bInVent) NextStep = (NextStep + 1) % UE_ARRAY_COUNT(Steps);
-    NextStepTime = Now + (bInVent ? 0.16 : 0.25);
+    const float Stride = bInVent ? 51.0f : bCrab ? 74.0f : 117.5f;
+    if (StepDistance < Stride || Now < NextStepTime) return;
+    const float Volume = FMath::FRandRange(0.79f, 1.15f);
+    const float Pitch = FMath::FRandRange(bCrab ? 0.85f : 0.89f, bCrab ? 1.15f : 1.11f);
+    if (bInVent)
+    {
+        PlayOneShot(TEXT("Vent_walking"), Location, Volume, Pitch);
+    }
+    else if (bCrab)
+    {
+        PlayOneShot(TEXT("Headcrab_Footsteps"), Location, Volume, Pitch, DrawFootstep(CrabStepOrder, LastCrabStep));
+    }
+    else
+    {
+        PlayOneShot(TEXT("Human_Footsteps"), Location, Volume, Pitch, DrawFootstep(HumanStepOrder, LastHumanStep));
+    }
+    NextStepTime = Now + (bInVent ? 0.16 : bCrab ? 0.15 : 0.25);
     StepDistance = 0;
 }
 
@@ -530,29 +627,48 @@ UFMODEvent* UCrabLifeAudioSubsystem::FindEvent(FName Name)
     return Event;
 }
 
-void UCrabLifeAudioSubsystem::PlayOneShot(FName Name, FVector Location)
+void UCrabLifeAudioSubsystem::PlayOneShot(FName Name, FVector Location, float Volume, float Pitch, int32 StepVariant)
 {
-    if (UFMODEvent* Event = FindEvent(Name))
+    UFMODEvent* Event = FindEvent(Name);
+    if (!Event) return;
+    if (const APlayerController* Controller = GetWorld()->GetFirstPlayerController())
     {
-        UFMODBlueprintStatics::PlayEventAtLocation(GetWorld(), Event, FTransform(Location), true);
-        UE_LOG(LogCrabLifeAudio, Verbose, TEXT("Cue %s"), *Name.ToString());
+        FVector Listener;
+        FRotator Rotation;
+        Controller->GetPlayerViewPoint(Listener, Rotation);
+        Volume *= NearGain(FVector::Distance(Listener, Location), 1050.0, 140.0);
     }
+    if (Volume <= 0.001f) return;
+    FFMODEventInstance Instance = UFMODBlueprintStatics::PlayEventAtLocation(GetWorld(), Event, FTransform(Location), false);
+    if (!UFMODBlueprintStatics::EventInstanceIsValid(Instance)) return;
+    UFMODBlueprintStatics::EventInstanceSetVolume(Instance, Volume);
+    UFMODBlueprintStatics::EventInstanceSetPitch(Instance, Pitch);
+    if (StepVariant != INDEX_NONE)
+    {
+        UFMODBlueprintStatics::EventInstanceSetParameter(Instance, TEXT("StepVariant"), StepVariant);
+    }
+    UFMODBlueprintStatics::EventInstancePlay(Instance);
+    UFMODBlueprintStatics::EventInstanceRelease(Instance);
+    UE_LOG(LogCrabLifeAudio, Verbose, TEXT("Cue %s (variant %d, gain %.3f, pitch %.3f)"), *Name.ToString(), StepVariant, Volume, Pitch);
 }
 
-UFMODAudioComponent* UCrabLifeAudioSubsystem::BeginAttached(FName Name, AActor& Actor)
+UFMODAudioComponent* UCrabLifeAudioSubsystem::BeginAttached(FName Name, AActor& Actor, float Volume)
 {
     USceneComponent* Root = Actor.GetRootComponent();
-    return Root ? BeginAttached(Name, *Root) : nullptr;
+    return Root ? BeginAttached(Name, *Root, Volume) : nullptr;
 }
 
-UFMODAudioComponent* UCrabLifeAudioSubsystem::BeginAttached(FName Name, USceneComponent& Parent)
+UFMODAudioComponent* UCrabLifeAudioSubsystem::BeginAttached(FName Name, USceneComponent& Parent, float Volume,
+    FVector RelativeLocation, bool bDrum)
 {
     UFMODEvent* Event = FindEvent(Name);
     if (!Event) return nullptr;
     UFMODAudioComponent* Component = UFMODBlueprintStatics::PlayEventAttached(
-        Event, &Parent, NAME_None, FVector::ZeroVector, EAttachLocation::KeepRelativeOffset, true, false, false);
+        Event, &Parent, NAME_None, RelativeLocation, EAttachLocation::KeepRelativeOffset, true, false, false);
     if (Component)
     {
+        if (Volume < 1.0f) SetFadingGain(*Component, Volume);
+        if (bDrum) Component->SetParameter(TEXT("NearbyDrums"), 1.0f);
         Component->Activate(true);
         UE_LOG(LogCrabLifeAudio, Verbose, TEXT("Attached cue %s to %s"), *Name.ToString(), *Parent.GetPathName());
     }
