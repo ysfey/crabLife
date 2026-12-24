@@ -1,11 +1,14 @@
 // Git Auto Sync
-// - Editor opens  -> `git fetch`; if the remote has new commits, asks "pull?" and runs
-//                    `git pull --ff-only` (never merges or rebases on its own).
+// - Editor opens  -> `git fetch`; if the remote has new commits, asks "pull?" and
+//                    fast-forwards to them (never merges or rebases on its own).
 // - Editor closes -> asks "push?"; on Yes: save all, ask for a commit title (required) and
 //                    note (optional), then `git add -A`, commit, `git push`.
 //                    Before committing it fetches; if someone pushed changes to the same files it warns
 //                    and offers to commit without pushing. If they changed other files only, our commit
-//                    is rebased onto theirs (`git pull --rebase`) so the push goes through.
+//                    is rebased onto theirs so the push goes through.
+//                    It refuses to commit during an unfinished merge/rebase or when a save failed.
+// Only fetch and push talk to the network, and only those can be cancelled: killing git while it rewrites
+// the working tree could leave half-updated assets behind.
 // Anything that fails is shown in a dialog; the editor is never left in a half-merged state.
 // Both prompts can be switched off per user: Editor Preferences > Plugins > Git Auto Sync.
 // git.exe is looked up on PATH, in the usual Git for Windows folders, then in GitHub Desktop's bundled copy;
@@ -42,6 +45,7 @@
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "FileHelpers.h"
+#include <atomic>
 #include "Misc/FileHelper.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Widgets/SWindow.h"
@@ -60,6 +64,7 @@ namespace GitAutoSync
 	struct FGitResult
 	{
 		bool bLaunched = false;
+		bool bCancelled = false; // stopped before it finished
 		int32 Code = -1;
 		FString Out;
 		FString Err;
@@ -154,6 +159,108 @@ namespace GitAutoSync
 		return Result;
 	}
 
+	// Set on shutdown so a background fetch can't keep the editor from closing.
+	static std::atomic<bool> bStopBackgroundGit{ false };
+
+	// Like RunGit, but for commands that wait on the network (fetch, push): can be stopped while running.
+	// Game thread: pass the progress dialog, its Cancel button stops git. Worker thread: pass nullptr,
+	// git is stopped on shutdown or after a time limit.
+	static FGitResult RunGitRemote(const FString& Args, FSlowTask* Progress)
+	{
+		FGitResult Result;
+		const FString& Git = GitPath();
+		if (Git.IsEmpty())
+		{
+			Result.Err = TEXT("git.exe bulunamadi. Git for Windows kurulu mu?");
+			return Result;
+		}
+
+		void* OutRead = nullptr;
+		void* OutWrite = nullptr;
+		void* ErrRead = nullptr;
+		void* ErrWrite = nullptr;
+		if (!FPlatformProcess::CreatePipe(OutRead, OutWrite) || !FPlatformProcess::CreatePipe(ErrRead, ErrWrite))
+		{
+			FPlatformProcess::ClosePipe(OutRead, OutWrite);
+			FPlatformProcess::ClosePipe(ErrRead, ErrWrite);
+			Result.Err = TEXT("git icin pipe acilamadi.");
+			return Result;
+		}
+
+		const FString Dir = RepoDir();
+		const FString Params = FString::Printf(TEXT("-C \"%s\" %s"), *Dir, *Args);
+		// Detached + really hidden = no console window, same as ExecProcess.
+		FProcHandle Process = FPlatformProcess::CreateProc(*Git, *Params, /*bLaunchDetached*/ true, /*bLaunchHidden*/ true,
+			/*bLaunchReallyHidden*/ true, nullptr, 0, *Dir, OutWrite, nullptr, ErrWrite);
+		Result.bLaunched = Process.IsValid();
+
+		if (Result.bLaunched)
+		{
+			TArray<uint8> OutBytes;
+			TArray<uint8> ErrBytes;
+			// Keep both pipes drained; git blocks when one fills up.
+			auto Drain = [&]()
+			{
+				TArray<uint8> Chunk;
+				if (FPlatformProcess::ReadPipeToArray(OutRead, Chunk)) { OutBytes.Append(Chunk); }
+				Chunk.Reset();
+				if (FPlatformProcess::ReadPipeToArray(ErrRead, Chunk)) { ErrBytes.Append(Chunk); }
+			};
+
+			const double Deadline = FPlatformTime::Seconds() + 600.0; // worker only; a dialog has Cancel instead
+			while (FPlatformProcess::IsProcRunning(Process))
+			{
+				Drain();
+				if (Progress)
+				{
+					Progress->TickProgress();
+					Result.bCancelled = Progress->ShouldCancel();
+				}
+				else
+				{
+					Result.bCancelled = bStopBackgroundGit || FPlatformTime::Seconds() > Deadline;
+				}
+				if (Result.bCancelled)
+				{
+					FPlatformProcess::TerminateProc(Process, /*KillTree*/ true); // git-remote-https is a child
+					break;
+				}
+				FPlatformProcess::Sleep(0.02f);
+			}
+			Drain();
+
+			auto ToText = [](TArray<uint8>& Bytes)
+			{
+				Bytes.Add(0);
+				return FString(UTF8_TO_TCHAR(reinterpret_cast<const ANSICHAR*>(Bytes.GetData())));
+			};
+			Result.Out = ToText(OutBytes);
+			Result.Err = ToText(ErrBytes);
+			if (Result.bCancelled)
+			{
+				// A terminated process reports exit code 0; Code stays -1 so this never counts as success.
+				Result.Err += TEXT("\nGit islemi durduruldu.");
+			}
+			else
+			{
+				FPlatformProcess::GetProcReturnCode(Process, &Result.Code);
+			}
+			FPlatformProcess::CloseProc(Process);
+		}
+
+		FPlatformProcess::ClosePipe(OutRead, OutWrite);
+		FPlatformProcess::ClosePipe(ErrRead, ErrWrite);
+		UE_LOG(LogGitAutoSync, Log, TEXT("git %s -> %d\n%s"), *Args, Result.Code, *Result.Combined());
+		return Result;
+	}
+
+	// Gives up when the transfer stalls (under 1 KB/s for a minute). Not used for push: packing large
+	// assets can be silent for longer than that.
+	static FGitResult Fetch(FSlowTask* Progress)
+	{
+		return RunGitRemote(TEXT("-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 --no-optional-locks fetch -q"), Progress);
+	}
+
 	static bool IsGitRepo()
 	{
 		return RunGit(TEXT("rev-parse --is-inside-work-tree")).Ok();
@@ -169,6 +276,38 @@ namespace GitAutoSync
 			Result.Out.ParseIntoArrayLines(Lines, /*CullEmpty*/ true);
 		}
 		return Lines;
+	}
+
+	// Why committing would be wrong right now: conflicted files, or a merge/rebase nobody finished.
+	// `git add -A` would mark conflicts as resolved. Empty when it is safe to commit.
+	static TArray<FString> UnfinishedOperation()
+	{
+		TArray<FString> Reasons;
+		for (const FString& Path : GitLines(TEXT("diff --name-only --diff-filter=U")))
+		{
+			Reasons.Add(TEXT("cakisma: ") + Path.TrimStartAndEnd());
+		}
+
+		const TArray<FString> GitDir = GitLines(TEXT("rev-parse --absolute-git-dir"));
+		if (GitDir.Num() > 0)
+		{
+			const TCHAR* const Markers[][2] = {
+				{ TEXT("MERGE_HEAD"), TEXT("bitmemis merge") },
+				{ TEXT("rebase-merge"), TEXT("bitmemis rebase") },
+				{ TEXT("rebase-apply"), TEXT("bitmemis rebase") },
+				{ TEXT("CHERRY_PICK_HEAD"), TEXT("bitmemis cherry-pick") },
+				{ TEXT("REVERT_HEAD"), TEXT("bitmemis revert") },
+			};
+			for (const auto& Marker : Markers)
+			{
+				const FString Path = FPaths::Combine(GitDir[0].TrimStartAndEnd(), Marker[0]);
+				if (IFileManager::Get().FileExists(*Path) || IFileManager::Get().DirectoryExists(*Path))
+				{
+					Reasons.Add(Marker[1]);
+				}
+			}
+		}
+		return Reasons;
 	}
 
 	// Commits on the remote branch that we don't have yet. 0 when there is no upstream.
@@ -478,7 +617,7 @@ namespace GitAutoSync
 	static FRepoStatus ReadRepoStatus()
 	{
 		FRepoStatus Status;
-		if (GitPath().IsEmpty() || !RunGit(TEXT("--no-optional-locks fetch -q")).bLaunched)
+		if (GitPath().IsEmpty() || !Fetch(nullptr).bLaunched || bStopBackgroundGit)
 		{
 			return Status;
 		}
@@ -699,6 +838,7 @@ public:
 			IMainFrameModule::FMainFrameCanCloseEditor::CreateRaw(this, &FGitAutoSyncModule::OnCanCloseEditor));
 
 		// Status bar: branch and how far we are from GitHub.
+		GitAutoSync::bStopBackgroundGit = false;
 		Alive = MakeShared<bool>(true);
 		StatusTickHandle = FTSTicker::GetCoreTicker().AddTicker(
 			FTickerDelegate::CreateRaw(this, &FGitAutoSyncModule::TickStatus), 2.0f);
@@ -720,7 +860,8 @@ public:
 			FTSTicker::GetCoreTicker().RemoveTicker(StatusTickHandle);
 			StatusTickHandle.Reset();
 		}
-		// The worker runs code from this DLL; let it finish before the module goes away.
+		// The worker runs code from this DLL; stop its fetch and let it finish before the module goes away.
+		GitAutoSync::bStopBackgroundGit = true;
 		if (StatusFuture.IsValid())
 		{
 			StatusFuture.Wait();
@@ -880,9 +1021,12 @@ private:
 		// Find out first whether the remote has anything new; skip the question if not.
 		{
 			FScopedSlowTask FetchTask(1.f, LOCTEXT("Fetching", "GitHub kontrol ediliyor (git fetch)..."));
-			FetchTask.MakeDialog();
+			FetchTask.MakeDialog(/*bShowCancelButton*/ true);
 			FetchTask.EnterProgressFrame();
-			GitAutoSync::RunGit(TEXT("fetch"));
+			if (GitAutoSync::Fetch(&FetchTask).bCancelled)
+			{
+				return;
+			}
 		}
 
 		const GitAutoSync::FGitResult Behind = GitAutoSync::RunGit(TEXT("rev-list --count HEAD..@{u}"));
@@ -912,11 +1056,11 @@ private:
 			return;
 		}
 
-		FScopedSlowTask Task(1.f, LOCTEXT("Pulling", "GitHub'dan son degisiklikler cekiliyor (git pull)..."));
+		FScopedSlowTask Task(1.f, LOCTEXT("Pulling", "GitHub'dan son degisiklikler aliniyor..."));
 		Task.MakeDialog();
 		Task.EnterProgressFrame();
 
-		const GitAutoSync::FGitResult Pull = GitAutoSync::RunGit(TEXT("pull --ff-only"));
+		const GitAutoSync::FGitResult Pull = GitAutoSync::RunGit(TEXT("merge --ff-only @{u}")); // already fetched above
 		if (!Pull.Ok())
 		{
 			TArray<FString> ErrorLines;
@@ -1011,16 +1155,43 @@ private:
 
 	bool CommitAndPush()
 	{
+		bool bClose = false;
+		if (BlockedByUnfinishedOperation(bClose))
+		{
+			return bClose;
+		}
+
 		// Save everything so the commit contains what the user sees in the editor.
-		FEditorFileUtils::SaveDirtyPackages(/*bPromptUserToSave*/ false, /*bSaveMapPackages*/ true, /*bSaveContentPackages*/ true);
+		// The return value is false only on cancel; a failed save still returns true, so check what stayed dirty.
+		const bool bSaved = FEditorFileUtils::SaveDirtyPackages(
+			/*bPromptUserToSave*/ false, /*bSaveMapPackages*/ true, /*bSaveContentPackages*/ true);
+		TArray<UPackage*> StillDirty;
+		FEditorFileUtils::GetDirtyPackages(StillDirty);
+		if (!bSaved || StillDirty.Num() > 0)
+		{
+			TArray<FString> Lines;
+			for (const UPackage* Package : StillDirty)
+			{
+				Lines.AddUnique(Package->GetName());
+			}
+			return AskCloseWithoutCommit(
+				LOCTEXT("SaveIncompleteTitle", "Git Auto Sync - Kaydetme Tamamlanmadi"),
+				LOCTEXT("SaveIncomplete",
+					"Bazi dosyalar kaydedilemedi ya da kaydetme iptal edildi. Eksik is gitmesin diye commit ve push yapilmadi.\n\n"
+					"Editoru acik tutup dosyalari kaydet, sonra tekrar kapat."),
+				Lines);
+		}
 
 		// Has someone pushed changes to the same files meanwhile? Unreal assets can't be merged,
 		// so find out before committing instead of after a failed push.
 		{
 			FScopedSlowTask FetchTask(1.f, LOCTEXT("CheckingRemote", "GitHub'daki yeni degisiklikler kontrol ediliyor (git fetch)..."));
-			FetchTask.MakeDialog();
+			FetchTask.MakeDialog(/*bShowCancelButton*/ true);
 			FetchTask.EnterProgressFrame();
-			GitAutoSync::RunGit(TEXT("fetch"));
+			if (GitAutoSync::Fetch(&FetchTask).bCancelled)
+			{
+				return false;
+			}
 		}
 		const int32 Behind = GitAutoSync::CommitsBehind();
 		bool bPushAllowed = true;
@@ -1076,8 +1247,14 @@ private:
 			return false;
 		}
 
+		// Again: a merge may have been started elsewhere while the dialogs were open.
+		if (BlockedByUnfinishedOperation(bClose))
+		{
+			return bClose;
+		}
+
 		FScopedSlowTask Task(3.f, LOCTEXT("Pushing", "GitHub'a gonderiliyor..."));
-		Task.MakeDialog();
+		Task.MakeDialog(/*bShowCancelButton*/ true); // Cancel stops the push; the commit stays local
 
 		Task.EnterProgressFrame(1.f, LOCTEXT("Adding", "git add"));
 		GitAutoSync::FGitResult Step = GitAutoSync::RunGit(TEXT("add -A"));
@@ -1116,19 +1293,53 @@ private:
 		if (Behind > 0)
 		{
 			// Remote changed only other files: put our commit on top of theirs so the push can go through.
-			Step = GitAutoSync::RunGit(TEXT("pull --rebase"));
+			Step = GitAutoSync::RunGit(TEXT("rebase @{u}")); // already fetched above
 			if (!Step.Ok())
 			{
 				GitAutoSync::RunGit(TEXT("rebase --abort"));
 				return AskCloseAfterFailure(Step);
 			}
 		}
-		Step = GitAutoSync::RunGit(TEXT("push -u origin HEAD"));
+		Step = GitAutoSync::RunGitRemote(TEXT("push -u origin HEAD"), &Task);
 		if (!Step.Ok())
 		{
 			return AskCloseAfterFailure(Step);
 		}
 
+		return true;
+	}
+
+	// Nothing was committed. Returns true to close the editor anyway.
+	bool AskCloseWithoutCommit(const FText& Title, const FText& Message, TArray<FString> Lines)
+	{
+		if (Lines.Num() > 40)
+		{
+			const int32 Extra = Lines.Num() - 40;
+			Lines.SetNum(40);
+			Lines.Add(FString::Printf(TEXT("... ve %d tane daha"), Extra));
+		}
+		const int32 Choice = GitAutoSync::ShowDialog(Title, Message, Lines, GitAutoSync::ConflictRed,
+			{ LOCTEXT("NoCommitKeepOpen", "Editoru acik tut"),
+			  LOCTEXT("NoCommitClose", "Commit etmeden kapat") },
+			/*CloseIndex*/ 0,
+			/*bWithRecitationControls*/ true);
+		return Choice == 1;
+	}
+
+	// True when an unfinished merge/rebase forbids committing; bOutClose is then the user's choice.
+	bool BlockedByUnfinishedOperation(bool& bOutClose)
+	{
+		const TArray<FString> Reasons = GitAutoSync::UnfinishedOperation();
+		if (Reasons.Num() == 0)
+		{
+			return false;
+		}
+		bOutClose = AskCloseWithoutCommit(
+			LOCTEXT("UnfinishedTitle", "Git Auto Sync - Bitmemis Merge"),
+			LOCTEXT("Unfinished",
+				"Repoda bitmemis bir merge/rebase ya da cozulmemis cakisma var. Yanlis dosya gitmesin diye commit ve push yapilmadi.\n\n"
+				"Once GitHub Desktop'tan bitir ya da iptal et."),
+			Reasons);
 		return true;
 	}
 
